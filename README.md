@@ -22,7 +22,7 @@ To use it you must own *Gravity Rush* (PCSA00011) and supply your own legally du
 git-ignored. This project is not affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment.
 "PlayStation" and "PS Vita" are trademarks of their owners. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
-## Pipeline (from your own dump)
+## Pipeline (from your own dump).
 
 1. Analyse `eboot.bin.elf` (Ghidra scripts in `meta/scripts/`, `tools/imports.py`) to produce `meta/functions.json`,
    `meta/jumptables.json`, `meta/imports*.json` (git-ignored, game-derived). NID tables: `meta/db.yml`, `runtime/core/nid_*`.
