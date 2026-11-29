@@ -46,6 +46,7 @@ int desktop_init(const DesktopConfig *cfg) {
     }
     g_in_lock = SDL_CreateMutex();
     int w = 960 * cfg->scale, h = 544 * cfg->scale;
+    { const char *gw = getenv("GR_WINDOW"); int ww, hh; if (gw && sscanf(gw, "%dx%d", &ww, &hh) == 2 && ww > 64 && hh > 64) { w = ww; h = hh; } }   /* e.g. GR_WINDOW=2340x1080 to test widescreen */
     g_win = SDL_CreateWindow("Gravity Rush (native)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (g_win) g_has_vulkan = 1;
@@ -220,6 +221,14 @@ static void sample_input(void) {
         g_in.front[0].x = (float)mx / (float)ww; g_in.front[0].y = (float)my / (float)wh;
     }
     { float ax, ay; if (autotouch(&ax, &ay)) { g_in.front_count = 1; g_in.front[0].id = 0; g_in.front[0].x = ax; g_in.front[0].y = ay; } }
+    /* Gravity Slide (L2+R2): two bottom-corner fingers (as the Android layer does) + slide_active so runtime/input injects the tilt roll from left stick X */
+    g_in.slide_active = 0; g_in.slide_stick = 0.0f;
+    if ((b & PLAT_BTN_L2) && (b & PLAT_BTN_R2) && g_in.front_count + 2 <= 8) {
+        g_in.slide_active = 1; g_in.slide_stick = (float)(g_in.lx - 128) / 127.0f;
+        if (g_in.slide_stick < -1.0f) g_in.slide_stick = -1.0f;
+        g_in.front[g_in.front_count].id = 9001; g_in.front[g_in.front_count].x = 0.22f; g_in.front[g_in.front_count++].y = 0.90f;
+        g_in.front[g_in.front_count].id = 9002; g_in.front[g_in.front_count].x = 0.78f; g_in.front[g_in.front_count++].y = 0.90f;
+    }
     memcpy(g_in.gyro, gyro, sizeof gyro); memcpy(g_in.accel, accel, sizeof accel);
     g_in.has_motion = has_motion;
     SDL_UnlockMutex(g_in_lock);

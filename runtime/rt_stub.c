@@ -44,5 +44,6 @@ void rt_import(GuestCtx *c, uint32_t nid) {
 
 void rt_trap(GuestCtx *c, uint32_t addr) { (void)c; rt_abort(1, addr); }
 void rt_bad_return(GuestCtx *c, uint32_t pc) { (void)c; rt_abort(3, pc); }
+void rt_spin_wait(uint32_t level) { (void)level; }
 
 intptr_t *rt_setjmp_slot(GuestCtx *c) { static intptr_t slot[8]; (void)c; return slot; }

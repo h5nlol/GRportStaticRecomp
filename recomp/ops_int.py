@@ -687,13 +687,15 @@ MULS = {'mul', 'mla', 'mls', 'umull', 'smull', 'umlal', 'smlal', 'umaal', 'sdiv'
         'smlawb', 'smlawt', 'smlalbb', 'smlalbt', 'smlaltb', 'smlaltt', 'smuad', 'smuadx', 'smusd', 'smusdx',
         'smlad', 'smladx', 'smlsd', 'smlsdx', 'smlald', 'smlaldx', 'smlsld', 'smlsldx', 'smmul', 'smmulr',
         'smmla', 'smmlar', 'smmls', 'smmlsr'}
-NOPS = {'nop', 'hint', 'it', 'pld', 'pldw', 'pli', 'yield', 'wfe', 'wfi', 'sev', 'dbg'}
+NOPS = {'nop', 'hint', 'it', 'pld', 'pldw', 'pli', 'wfi', 'sev', 'dbg'}
 
 
 def emit(ins, em):
     n = ins.name
     if n in NOPS:
         return []
+    if n in ('yield', 'wfe'):
+        return ['GYIELD();']
     if n in ('dmb', 'dsb', 'isb'):
         return ['GFENCE();']
     if n in ARITH:

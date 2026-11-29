@@ -57,7 +57,12 @@ typedef struct PlatInput {
     int      has_quat;                /* 1 if quat[] is valid hardware-fused orientation */
     int      motion_epoch;            /* incremented by platform on display rotation change or user recenter */
     uint64_t motion_ts_us;            /* latest hardware sensor timestamp in us (0 = use wall clock) */
+    /* Gravity Slide tilt steering (zero-init safe): while slide_active, runtime/input injects a roll of -slide_stick * GR_SLIDE_TILT_DEG
+     * degrees (about the screen normal) into the motion state the game reads. slide_stick: -1 (left) .. +1 (right). */
+    int      slide_active;
+    float    slide_stick;
 } PlatInput;
+#define PLAT_INPUT_HAS_SLIDE 1
 void plat_get_input(PlatInput *out);
 
 /* ---- audio ---- */

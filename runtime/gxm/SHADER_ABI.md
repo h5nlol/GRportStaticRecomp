@@ -54,6 +54,8 @@ layout(push_constant) uniform GxmPC {
   offset into the *default* uniform buffer (container index 14). Floats are stored as IEEE-754 bits (as the guest
   wrote them via `sceGxmSetUniformDataF`), so `uintBitsToFloat(ring[..][..])` gives the float. Half-float/int params
   are raw bits at the offsets the GXP says.
+* Memory-read user buffers (skinning palettes: JSON `uniform_buffers[].memory_read = true`) have no container size in the GXP; the runtime copies exactly the JSON `words`
+  (clamped to committed guest pages), falling back to 4096 words when the JSON has no entry.
 * The ring is also padded: reads up to 64 KiB past a slot base never fault (but contain stale data).
 
 ## 3. Vertex stage interface

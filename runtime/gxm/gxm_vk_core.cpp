@@ -1,7 +1,18 @@
 /* gxm_vk_core.cpp - Vulkan instance/device, GPU memory, ring arenas, command slots, submission + completion thread, swapchain/present. */
 #include "gxm_vk_internal.h"
 
-VkS &V = *new VkS();   // leaked on purpose (threads outlive static destruction)
+VkS &V = *new VkS();
+float g_wide_aspect = 0.0f;   /* see gxm_vk_internal.h */
+uint32_t vkc_wide_full_w() { uint32_t H = (uint32_t)ceilf(408.0f * V.scale); uint32_t W = (uint32_t)(H * g_wide_aspect * 0.5f + 0.5f) * 2u; return W < 64 ? 64 : W; }
+/* fraction of the screen width covered by the centred 16:9 HUD region (1 = no widescreen); used by the touch mapping in runtime/input */
+std::atomic<int> g_wide_ui_full{0};   /* 1 while the last displayed frame was a 3D screen (touches map over the whole widened image), 0 for 16:9 UI screens */
+extern "C" float gxm_hud_fraction(void) { if (g_wide_aspect <= 0.0f || g_wide_ui_full.load() || vkc_aspect_narrow()) return 1.0f; return (float)ceilf(720.0f * V.scale) / (float)vkc_wide_full_w(); }
+/* fraction of the screen height covered by the vertically centred HUD band (narrow aspects only: the 16:9 HUD is scaled to the width, so it is shorter than the 3D image) */
+extern "C" float gxm_hud_fraction_y(void) { if (!vkc_aspect_narrow() || g_wide_ui_full.load()) return 1.0f; return std::min(1.0f, (float)vkc_wide_full_w() / (float)ceilf(720.0f * V.scale)); }
+/* where the last presented image sits in the window, normalised 0..1 (for the platform's touch mapping); returns 0 until the first present */
+static std::atomic<float> g_pres_rect[4]; static std::atomic<int> g_pres_valid{0};
+extern "C" int gxm_present_rect(float *x0, float *y0, float *x1, float *y1) { if (!g_pres_valid.load()) return 0; *x0 = g_pres_rect[0]; *y0 = g_pres_rect[1]; *x1 = g_pres_rect[2]; *y1 = g_pres_rect[3]; return 1; }
+   // leaked on purpose (threads outlive static destruction)
 GxmGlobals G;
 uint8_t *g_gmem = nullptr;
 thread_local int g_cur_slot = -1;
@@ -195,24 +206,48 @@ void vk_wait_serial(uint64_t s) {
 bool vk_serial_done(uint64_t s) { return V.done_serial.load() >= s; }
 uint64_t vk_last_serial() { std::lock_guard<std::mutex> lk(V.sub_mu); return V.next_serial - 1; }
 
-static uint64_t submit_raw(const VkCommandBuffer *cbs, uint32_t ncb, VkSemaphore wait, VkPipelineStageFlags wstage, VkSemaphore signal, SubmitRec &rec) {
+/* Submit batching: the command buffers of mid-scene splits (no notification / sync object attached, nobody waits for them) are not submitted at once but queued and go out in the
+ * same vkQueueSubmit as the next submit of the scene (the scene's final submit, a midscene flush ...): ~13 -> ~6 submits per frame. Guarded by V.queue_mu; slot state is only touched
+ * under g_be_mu (a pending slot stays `recording` so it is neither reused nor lets the ring tail move). GXM_BATCH_SUBMIT=0 disables. */
+struct PendSub { VkCommandBuffer cbs[2]; uint32_t ncb; SubmitRec rec; int slot; uint64_t re; };
+static std::vector<PendSub> g_pend;
+static const bool g_batch = !getenv("GXM_BATCH_SUBMIT") || atoi(getenv("GXM_BATCH_SUBMIT")) != 0;
+
+/* queue_mu held. take_pending: the queued pieces go first in the same submit (their SubmitRec parts ride along in rec.subs). */
+static uint64_t submit_locked(const VkCommandBuffer *cbs, uint32_t ncb, VkSemaphore wait, VkPipelineStageFlags wstage, VkSemaphore signal, SubmitRec &rec, bool take_pending) {
     { std::lock_guard<std::mutex> lk(V.sub_mu); if (!V.fence_pool.empty()) { rec.fence = V.fence_pool.back(); V.fence_pool.pop_back(); } }
     if (!rec.fence) { VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VKCHK(vkCreateFence(V.dev, &fi, nullptr, &rec.fence)); }
-    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = ncb; si.pCommandBuffers = cbs;
+    std::vector<VkCommandBuffer> all; std::vector<int> pslots; std::vector<uint64_t> pre;
+    if (take_pending) for (auto &p : g_pend) { for (uint32_t i = 0; i < p.ncb; i++) all.push_back(p.cbs[i]); pslots.push_back(p.slot); pre.push_back(p.re); rec.subs.push_back(std::move(p.rec)); }
+    if (take_pending) g_pend.clear();
+    for (uint32_t i = 0; i < ncb; i++) all.push_back(cbs[i]);
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = (uint32_t)all.size(); si.pCommandBuffers = all.data();
     if (wait) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &wait; si.pWaitDstStageMask = &wstage; }
     if (signal) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &signal; }
-    std::lock_guard<std::mutex> qk(V.queue_mu);
     {
         std::lock_guard<std::mutex> lk(V.sub_mu);
         rec.serial = V.next_serial++;
     }
+    g_prof.submits++;
     VKCHK(vkQueueSubmit(V.queue, 1, &si, rec.fence));
+    for (size_t i = 0; i < pslots.size(); i++) { Slot &ps = V.slots[pslots[i]]; ps.re = pre[i]; ps.serial = rec.serial; ps.pending = false; ps.recording = false; }
     {
         std::lock_guard<std::mutex> lk(V.sub_mu);
         V.inflight.push_back(rec);
     }
     V.sub_cv.notify_all();
     return rec.serial;
+}
+static uint64_t submit_raw(const VkCommandBuffer *cbs, uint32_t ncb, VkSemaphore wait, VkPipelineStageFlags wstage, VkSemaphore signal, SubmitRec &rec) {
+    std::lock_guard<std::mutex> qk(V.queue_mu);
+    return submit_locked(cbs, ncb, wait, wstage, signal, rec, false);   /* present submits leave other threads' pending scene pieces alone (they are not part of any presented frame yet) */
+}
+/* submit everything queued as one batch (caller holds g_be_mu, or is at shutdown) */
+static void flush_pending() {
+    std::lock_guard<std::mutex> qk(V.queue_mu);
+    if (g_pend.empty()) return;
+    SubmitRec rec; rec.slot = -1;
+    submit_locked(nullptr, 0, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, rec, true);
 }
 
 /* ================================================================================================ */
@@ -267,7 +302,7 @@ uint8_t *vkc_ring_alloc(uint64_t bytes, uint64_t align, uint64_t *out_off) {
             const Slot &s = V.slots[i];
             if (!s.recording && s.serial && !vk_serial_done(s.serial) && s.rb < ob) { ob = s.rb; oldest = i; }
         }
-        if (oldest < 0) return nullptr;
+        if (oldest < 0) { bool had; { std::lock_guard<std::mutex> qk(V.queue_mu); had = !g_pend.empty(); } if (had) { flush_pending(); continue; } return nullptr; }
         { uint64_t t0 = rt_time_us(); vk_wait_serial(V.slots[oldest].serial); g_prof.ring_us += rt_time_us() - t0; }
     }
     V.ring_head = p + bytes; *out_off = phys;
@@ -284,13 +319,24 @@ uint64_t vkc_submit_slot(std::vector<Notification> &&notifs, std::vector<SyncObj
     SubmitRec rec; rec.slot = g_cur_slot; rec.notifs = std::move(notifs); rec.syncs = std::move(syncs);
     extern void vkd_prepare_rec(SubmitRec &rec);
     vkd_prepare_rec(rec);
-    uint64_t s = submit_raw(cbs, ncb, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, rec);
+    if (g_batch && keep_open_next && rec.notifs.empty() && rec.syncs.empty()) {   /* mid-scene split: nobody waits for it, goes out with the next submit of the scene */
+        std::lock_guard<std::mutex> qk(V.queue_mu);
+        if (g_pend.size() < 6) {
+            PendSub p; p.cbs[0] = cbs[0]; p.cbs[1] = cbs[1]; p.ncb = ncb; p.slot = g_cur_slot; p.re = V.ring_head; p.rec = std::move(rec);
+            if (ncb == 1) p.cbs[0] = cbs[0];
+            g_pend.push_back(std::move(p)); sl.pending = true; sl.re = V.ring_head; g_cur_slot = -1; g_prof.merged++;
+            return 0;
+        }
+    }
+    uint64_t s;
+    { std::lock_guard<std::mutex> qk(V.queue_mu); s = submit_locked(cbs, ncb, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, rec, true); }
     sl.re = V.ring_head; sl.serial = s; sl.recording = false; g_cur_slot = -1;
     return s;
 }
 
 void vk_finish() {
     if (!V.dev) return;
+    flush_pending();
     if (g_cur_slot >= 0) { /* flush what is recorded so far (outside of a render pass only) */ }
     uint64_t s = vk_last_serial();
     vk_wait_serial(s);
@@ -376,6 +422,7 @@ static bool create_device() {
     if (force && (force[0] == 'B' || force[0] == 'b')) have_roaa = false;
     V.fbf_mode = have_roaa ? 1 : 2;
     if (have_roaa) dev_exts.push_back(roaa_name);
+    GXM_LOGI("device caps: api %u.%u.%u driver 0x%x mirrorClampToEdge=%d imageFormatList=%d fillModeNonSolid=%d clipDistance=%d maxStorageBufferRange=%u maxPushConstants=%u maxImageDim2D=%u", VK_VERSION_MAJOR(V.props.apiVersion), VK_VERSION_MINOR(V.props.apiVersion), VK_VERSION_PATCH(V.props.apiVersion), V.props.driverVersion, (int)V.have_mirror_clamp, (int)V.have_fmt_list, (int)V.have_fill_nonsolid, (int)V.have_clip_distance, V.props.limits.maxStorageBufferRange, V.props.limits.maxPushConstantsSize, V.props.limits.maxImageDimension2D);
     GXM_LOGI("framebuffer fetch path: %s", have_roaa ? "A (rasterization-order attachment access, no barriers)" : "B (self-dependency + by-region barrier before each fb_fetch draw)");
     VkPhysicalDeviceFeatures2 f2en{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 }; f2en.features = f;
     VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_en{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT };
@@ -488,7 +535,24 @@ bool vk_init(const SceGxmInitParamsHost &p) {
     if (V.dev) return true;
     const char *sc = getenv("GXM_SCALE"); if (!sc) sc = getenv("GR_SCALE");
     V.scale = sc ? (float)atof(sc) : G.scale; if (V.scale < 0.5f || V.scale > 4.0f) V.scale = 2.0f;
+    {   /* 120 fps mode: the GPU (Adreno, 80-98 % busy at 600-1200 MHz in the S25+ log at scale 3.0) cannot fit 2880x1632 into 8.3 ms; cap the render scale (GXM_SCALE_120=<x>, 0 = no cap; default 2.0) */
+        const char *fr = getenv("GR_FRAMERATE"); const char *c120 = getenv("GXM_SCALE_120"); float cap = c120 ? (float)atof(c120) : 2.0f;
+        if (fr && atoi(fr) >= 90 && cap >= 0.5f && V.scale > cap) { GXM_LOGI("120 fps: render scale %.2f capped to %.2f (GXM_SCALE_120=0 disables)", V.scale, cap); V.scale = cap; }
+    }
     G.scale = V.scale;
+    {   /* aspect: GR_ASPECT = native (default) | <number or w:h> (forced display aspect); GR_WIDESCREEN=0 = stock 16:9 (pillarbox).
+         * > 16:9 (1.80..3.0): 3D targets widened, HUD 16:9 centred/edge-anchored. 16:9: stock. < 16:9 (< 1.74) and explicitly requested (4:3 ...): 3D targets narrowed, HUD scaled to the width.
+         * Native (no number) uses the drawable's aspect but never narrows below 16:9 (a 16:10 tablet just gets bars). */
+        const char *ws = getenv("GR_WIDESCREEN"), *as = getenv("GR_ASPECT");
+        float ar = 0.0f; bool forced = false;
+        if (as && *as) { const char *c = strchr(as, ':'); if (c) { float a = (float)atof(as), b = (float)atof(c + 1); ar = b > 0 ? a / b : 0; } else ar = (float)atof(as); forced = ar > 0.0f; }
+        bool on = (ws && atoi(ws) > 0) || ar > 0.0f;
+        if (ws && *ws && atoi(ws) <= 0) on = false;
+        if (on && ar <= 0.0f) { int w = 0, h = 0; plat_get_drawable_size(&w, &h); if (w > 0 && h > 0) ar = (float)std::max(w, h) / (float)std::min(w, h); }
+        if (on && ar > 1.80f) { g_wide_aspect = std::min(ar, 3.0f); GXM_LOGI("widescreen on: aspect %.4f (render targets %ux%u)", g_wide_aspect, vkc_wide_full_w(), (uint32_t)ceilf(408.0f * V.scale)); }
+        else if (on && forced && ar >= 1.0f && ar < 1.74f) { g_wide_aspect = ar; GXM_LOGI("narrow aspect on: %.4f (render targets %ux%u, HUD scaled to the width)", g_wide_aspect, vkc_wide_full_w(), (uint32_t)ceilf(408.0f * V.scale)); }
+        else if (on) GXM_LOGI("aspect %.3f: stock 16:9 (pillarbox / letterbox on the screen)", ar);
+    }
     if (!create_instance() || !create_device()) return false;
     create_layouts_and_ring();
     create_dummies();
@@ -613,8 +677,9 @@ void vk_present(const DisplayFB &fb) {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
         VkClearColorValue cc = { { 0, 0, 0, 1 } }; VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &rng);
-        float sx = (float)V.sc.ext.width / (float)src->vw, sy = (float)V.sc.ext.height / (float)src->vh, s = std::min(sx, sy);
-        int dw = (int)(src->vw * s), dh = (int)(src->vh * s), dx = ((int)V.sc.ext.width - dw) / 2, dy = ((int)V.sc.ext.height - dh) / 2;
+        float sx = (float)V.sc.ext.width / (float)src->w, sy = (float)V.sc.ext.height / (float)src->h, s = std::min(sx, sy);   /* host image aspect (equals vw:vh unless widescreen widened it) */
+        int dw = (int)(src->w * s), dh = (int)(src->h * s), dx = ((int)V.sc.ext.width - dw) / 2, dy = ((int)V.sc.ext.height - dh) / 2;
+        { float W = (float)V.sc.ext.width, Hh = (float)V.sc.ext.height; g_pres_rect[0] = dx / W; g_pres_rect[1] = dy / Hh; g_pres_rect[2] = (dx + dw) / W; g_pres_rect[3] = (dy + dh) / Hh; g_pres_valid = 1; }
         VkImageBlit bl{}; bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bl.dstSubresource = bl.srcSubresource;
         bl.srcOffsets[1] = { (int32_t)src->w, (int32_t)src->h, 1 }; bl.dstOffsets[0] = { dx, dy, 0 }; bl.dstOffsets[1] = { dx + dw, dy + dh, 1 };
         vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
@@ -631,9 +696,10 @@ void vk_present(const DisplayFB &fb) {
             uint64_t pq0 = rt_time_us(); r = vkQueuePresentKHR(V.queue, &pi); g_prof.presq_us += rt_time_us() - pq0;
         }
         V.frame++; V.epoch++;
+        if (V.frame % 300 == 0) GXM_LOGI("gxm perf: vkQueueSubmit %llu (+%llu scene pieces batched into them), direct depth samples %llu, depth/stencil copies %llu, uniform bytes compared %llu MB", (unsigned long long)g_prof.submits.load(), (unsigned long long)g_prof.merged.load(), (unsigned long long)g_prof.tap_direct.load(), (unsigned long long)g_prof.tap_n.load(), (unsigned long long)g_prof.ub_bytes.load() >> 20);
         { extern void vk_save_pipeline_cache_if_dirty(); if (V.frame % 900 == 0) vk_save_pipeline_cache_if_dirty(); }   /* every ~15 s at 60 fps, only if new pipelines appeared */
         if (V.frame % 300 == 0) { static uint64_t t0 = rt_time_us(), last = t0, lf = 0; uint64_t now = rt_time_us(); GXM_LOGI("presented %llu frames, %.1f fps recently", (unsigned long long)V.frame, (V.frame - lf) * 1e6 / (double)(now - last));
-          if (true) GXM_LOGI("profile (ms, cumulative): pipeline %llu (%llu), texture-create %llu (%llu), texture-hash %llu, sync-wait %llu, slot-wait %llu, ring-wait %llu, writeback-wait %llu; present internals: acquire %llu pcb-wait %llu queuePresent %llu; display: gpu-wait %llu queue-idle %llu present %llu vblank-wait %llu callback %llu; render-thread cpu (ms): draw %llu [idx-scan+vertex/index copy %llu, uniform copy %llu, descriptor-sets %llu, pipeline-lookup+state+record %llu] begin-scene %llu end-scene %llu; scenes %llu draws %llu splits %llu; visibility queries %llu (over-budget %llu), results %llu (zero %llu); split reasons: self-sample %llu fb-fetch-switch %llu ring/desc %llu render-area %llu (area-limited passes %llu); depth/stencil taps %llu (%llu MB), sub-rect crops %llu (%llu MB); uniform buffers re-checked %llu, changed after draw %llu", (unsigned long long)g_prof.pipe_us / 1000, (unsigned long long)g_prof.pipes.load(), (unsigned long long)g_prof.tex_us / 1000, (unsigned long long)g_prof.texs.load(), (unsigned long long)g_prof.hash_us / 1000, (unsigned long long)g_prof.sync_us / 1000, (unsigned long long)g_prof.slot_us / 1000, (unsigned long long)g_prof.ring_us / 1000, (unsigned long long)g_prof.wb_us / 1000, (unsigned long long)g_prof.acq_us / 1000, (unsigned long long)g_prof.pcbwait_us / 1000, (unsigned long long)g_prof.presq_us / 1000, (unsigned long long)g_gpuwait_us.load() / 1000, (unsigned long long)g_idle_us.load() / 1000, (unsigned long long)g_present_us.load() / 1000, (unsigned long long)g_vblank_wait_us.load() / 1000, (unsigned long long)g_cb_us.load() / 1000, (unsigned long long)g_prof.draw_us / 1000, (unsigned long long)g_prof.s_idx / 1000, (unsigned long long)g_prof.s_ubvb / 1000, (unsigned long long)g_prof.desc_us / 1000, (unsigned long long)g_prof.s_rec / 1000, (unsigned long long)g_prof.begin_us / 1000, (unsigned long long)g_prof.end_us / 1000, (unsigned long long)g_prof.scenes.load(), (unsigned long long)g_prof.draws.load(), (unsigned long long)g_prof.split.load(), (unsigned long long)g_prof.vis_q.load(), (unsigned long long)g_prof.vis_over.load(), (unsigned long long)g_prof.vis_total.load(), (unsigned long long)g_prof.vis_zero.load(), (unsigned long long)g_prof.split_self.load(), (unsigned long long)g_prof.split_fbf.load(), (unsigned long long)g_prof.split_ring.load(), (unsigned long long)g_prof.split_area.load(), (unsigned long long)g_prof.area_passes.load(), (unsigned long long)g_prof.tap_n.load(), (unsigned long long)g_prof.tap_kb.load() / 1024, (unsigned long long)g_prof.crop_n.load(), (unsigned long long)g_prof.crop_kb.load() / 1024, (unsigned long long)g_prof.ub_checked.load(), (unsigned long long)g_prof.ub_late.load()); last = now; lf = V.frame; }
+          if (true) GXM_LOGI("profile (ms, cumulative): pipeline %llu (%llu), texture-create %llu (%llu), texture-hash %llu, sync-wait %llu, slot-wait %llu, ring-wait %llu, writeback-wait %llu; present internals: acquire %llu pcb-wait %llu queuePresent %llu; display: gpu-wait %llu queue-idle %llu present %llu vblank-wait %llu callback %llu; render-thread cpu (ms): draw %llu [idx-scan+vertex/index copy %llu, uniform copy %llu, descriptor-sets %llu, pipeline-lookup+state+record %llu, of which lock-free pre-pass (index scan + uniform hash) %llu] begin-scene %llu end-scene %llu; scenes %llu draws %llu splits %llu; visibility queries %llu (over-budget %llu), results %llu (zero %llu); split reasons: self-sample %llu fb-fetch-switch %llu ring/desc %llu render-area %llu (area-limited passes %llu); depth/stencil taps %llu (%llu MB), sub-rect crops %llu (%llu MB); uniform buffers re-checked %llu, changed after draw: user buffers %llu, default buffers %llu", (unsigned long long)g_prof.pipe_us / 1000, (unsigned long long)g_prof.pipes.load(), (unsigned long long)g_prof.tex_us / 1000, (unsigned long long)g_prof.texs.load(), (unsigned long long)g_prof.hash_us / 1000, (unsigned long long)g_prof.sync_us / 1000, (unsigned long long)g_prof.slot_us / 1000, (unsigned long long)g_prof.ring_us / 1000, (unsigned long long)g_prof.wb_us / 1000, (unsigned long long)g_prof.acq_us / 1000, (unsigned long long)g_prof.pcbwait_us / 1000, (unsigned long long)g_prof.presq_us / 1000, (unsigned long long)g_gpuwait_us.load() / 1000, (unsigned long long)g_idle_us.load() / 1000, (unsigned long long)g_present_us.load() / 1000, (unsigned long long)g_vblank_wait_us.load() / 1000, (unsigned long long)g_cb_us.load() / 1000, (unsigned long long)g_prof.draw_us / 1000, (unsigned long long)g_prof.s_idx / 1000, (unsigned long long)g_prof.s_ubvb / 1000, (unsigned long long)g_prof.desc_us / 1000, (unsigned long long)g_prof.s_rec / 1000, (unsigned long long)g_prof.pre_us / 1000, (unsigned long long)g_prof.begin_us / 1000, (unsigned long long)g_prof.end_us / 1000, (unsigned long long)g_prof.scenes.load(), (unsigned long long)g_prof.draws.load(), (unsigned long long)g_prof.split.load(), (unsigned long long)g_prof.vis_q.load(), (unsigned long long)g_prof.vis_over.load(), (unsigned long long)g_prof.vis_total.load(), (unsigned long long)g_prof.vis_zero.load(), (unsigned long long)g_prof.split_self.load(), (unsigned long long)g_prof.split_fbf.load(), (unsigned long long)g_prof.split_ring.load(), (unsigned long long)g_prof.split_area.load(), (unsigned long long)g_prof.area_passes.load(), (unsigned long long)g_prof.tap_n.load(), (unsigned long long)g_prof.tap_kb.load() / 1024, (unsigned long long)g_prof.crop_n.load(), (unsigned long long)g_prof.crop_kb.load() / 1024, (unsigned long long)g_prof.ub_checked.load(), (unsigned long long)g_prof.ub_late.load(), (unsigned long long)g_prof.ub_late_def.load()); last = now; lf = V.frame; }
         if (r == VK_ERROR_OUT_OF_DATE_KHR) create_swapchain();
         else if (r == VK_SUBOPTIMAL_KHR) {   /* only rebuild when the surface size really changed (SUBOPTIMAL is permanent when the compositor rotates for us) */
             VkSurfaceCapabilitiesKHR caps; if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.phys, V.surf, &caps) == VK_SUCCESS) {

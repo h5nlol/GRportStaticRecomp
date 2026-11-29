@@ -5,7 +5,7 @@
 #define VKCHK(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { GXM_LOGE("%s failed: %d (%s:%d)", #x, (int)_r, __FILE__, __LINE__); } } while (0)
 
 enum { NUM_SLOTS = 16, RING_BYTES = 128u << 20 };
-enum { MAX_PUSH = 96, QUERY_MAX = 2048 };
+enum { MAX_PUSH = 112, QUERY_MAX = 2048 };
 
 /* ---- GPU memory sub-allocator ---- */
 struct MemBlock;
@@ -20,6 +20,7 @@ struct DepthTap { VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDL
 struct RImg {
     VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE, view2 = VK_NULL_HANDLE, view_srgb = VK_NULL_HANDLE; Alloc mem; VkFormat fmt = VK_FORMAT_UNDEFINED;   /* view2: depth-only view for sampling */
     uint32_t w = 0, h = 0;            /* real (scaled) size */
+    float sx = 1.0f, sy = 1.0f;       /* host pixels per Vita pixel (x differs from y only for widescreen-widened targets) */
     uint32_t vw = 0, vh = 0;          /* Vita size */
     uint32_t key = 0;                 /* guest data address */
     bool valid = false;               /* has defined contents */
@@ -40,20 +41,22 @@ struct TexEntry {
     VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE, view_cube = VK_NULL_HANDLE; Alloc mem;
     uint64_t hash = 0; uint64_t epoch = 0; uint64_t last_use = 0; uint32_t bytes = 0; bool linear_ok = true; bool cube = false; bool bad = false;
     uint32_t data = 0, size = 0;
+    uint32_t stable = 0; uint64_t recheck_at = 0;   /* content re-validation back-off: consecutive unchanged checks, scene id before which the entry is trusted */
 };
 
 /* ---- command slots ---- */
 struct Notification { uint32_t addr, value; };
-struct WbJob { uint64_t ring_off; uint32_t w, h, vw, vh, vstride, gfmt, addr; VkFormat fmt; float scale; };
+struct WbJob { uint64_t ring_off; uint32_t w, h, vw, vh, vstride, gfmt, addr; VkFormat fmt; float scale; uint32_t rx = 0, ry = 0, rw = 0, rh = 0; /* rw/rh != 0: only this Vita-pixel rect was copied (ring holds just the region, image offset floor(rx*scale), floor(ry*scale)) */ };
 struct SubmitRec {
     std::vector<WbJob> wb;            /* render-target readbacks into guest memory (CPU reads of GPU-written surfaces) */
     uint64_t serial = 0; VkFence fence = VK_NULL_HANDLE; int slot = -1;
     std::vector<Notification> notifs;
     std::vector<SyncObj *> syncs;      /* nothing to do at completion currently (gpu_serial recorded at submit) */
-    struct VisRec { uint32_t q, idx, op; };
+    struct VisRec { uint32_t q, idx, op; bool cont = false; };   /* cont: continuation of the previous piece of the same test after a mid-scene split (SET must accumulate then) */
     std::vector<VisRec> vis; uint32_t vis_buf = 0, vis_stride = 0;
     int vis_slot = -1;
     int present_cb = -1;
+    std::vector<SubmitRec> subs;       /* scene pieces (mid-scene splits) whose command buffers were batched into this submit: visibility/writeback work of each */
 };
 struct RetireItem { uint64_t serial; VkImage img; VkImageView v0, v1; Alloc mem; VkBuffer buf; VkFramebuffer fb; };
 
@@ -65,6 +68,7 @@ struct Slot {
     uint32_t desc_sets_used = 0;
     VkQueryPool qpool = VK_NULL_HANDLE; uint32_t qused = 0;
     bool recording = false; bool ucb_open = false;
+    bool pending = false;              /* ended but not yet submitted (batched into the next submit of the scene) */
 };
 
 struct Swapchain {
@@ -108,9 +112,14 @@ struct VkS {
     std::mutex img_mu;
 };
 extern VkS &V;
+/* ---- widescreen (GR_WIDESCREEN / GR_ASPECT): the 3D scene targets (720x408, 360x204) are rendered wider than the guest believes; HUD stays 16:9 centred ---- */
+extern std::atomic<int> g_wide_ui_full;
+extern float g_wide_aspect;                     /* host image aspect (w/h) of the widened targets; 0 = widescreen off */
+uint32_t vkc_wide_full_w();                     /* host width of a widened (or, for aspects narrower than 16:9, narrowed) 720-wide target */
+static inline bool vkc_aspect_narrow() { return g_wide_aspect > 0.0f && g_wide_aspect < 1.74f; }   /* GR_ASPECT narrower than 16:9 (e.g. 4:3): HUD is scaled down uniformly to fit the width */
 extern thread_local int g_cur_slot;      /* slot being recorded by this thread (-1 = none): every guest thread that renders owns its own scene + slot */
 extern std::recursive_mutex g_be_mu;   /* backend caches (textures, pipelines, render targets, ring head) are shared: held during every scene/draw call */
-struct GxmProf { std::atomic<uint64_t> pipe_us{0}, pipes{0}, tex_us{0}, texs{0}, hash_us{0}, sync_us{0}, slot_us{0}, ring_us{0}, draws{0}, scenes{0}, split{0}, wb_us{0}, acq_us{0}, pcbwait_us{0}, presq_us{0}, draw_us{0}, begin_us{0}, end_us{0}, setl_us{0}, ucp_us{0}, desc_us{0}, tex_bind_us{0}, s_idx{0}, s_ubvb{0}, s_pipe{0}, s_rec{0}, vis_q{0}, vis_over{0}, vis_zero{0}, vis_total{0}, split_self{0}, split_fbf{0}, split_ring{0}, split_area{0}, area_passes{0}, tap_n{0}, tap_kb{0}, crop_n{0}, crop_kb{0}, ub_checked{0}, ub_late{0}; };
+struct GxmProf { std::atomic<uint64_t> pipe_us{0}, pipes{0}, tex_us{0}, texs{0}, hash_us{0}, sync_us{0}, slot_us{0}, ring_us{0}, draws{0}, scenes{0}, split{0}, wb_us{0}, acq_us{0}, pcbwait_us{0}, presq_us{0}, draw_us{0}, begin_us{0}, end_us{0}, setl_us{0}, ucp_us{0}, desc_us{0}, tex_bind_us{0}, s_idx{0}, pre_us{0}, s_ubvb{0}, s_pipe{0}, s_rec{0}, vis_q{0}, vis_over{0}, vis_zero{0}, vis_total{0}, split_self{0}, split_fbf{0}, split_ring{0}, split_area{0}, area_passes{0}, tap_n{0}, tap_kb{0}, crop_n{0}, crop_kb{0}, ub_checked{0}, ub_late{0}, ub_late_def{0}, tap_direct{0}, submits{0}, merged{0}, ub_bytes{0}; };
 extern GxmProf g_prof;
 
 /* core -> draw */

@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <sched.h>
+#endif
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
@@ -48,6 +51,31 @@ static void host_sleep_us(uint64_t us) {
 #else
     struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000 };
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+#endif
+}
+
+/* Guest spin loops (see GSPIN in guest.h): called every 1024 iterations with level = iterations/1024.
+ * The first ~65k iterations are free; then yield; after long spins sleep briefly so idle Havok workers
+ * (lock-free "decrement if positive" semaphore spin) do not burn a core / starve the other threads. */
+void rt_spin_wait(uint32_t level) {
+    if (level < 64) return;
+    if (level < 2048) {                       /* 65k..2M iterations: just give the core away */
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+        return;
+    }
+    /* > ~2M iterations (several ms) of pure spinning: the thread is idle (e.g. Havok worker between physics jobs) */
+#ifdef _WIN32
+    static __thread HANDLE tm; 
+    if (!tm) tm = CreateWaitableTimerExW(NULL, NULL, 0x2 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    if (tm) { LARGE_INTEGER due; due.QuadPart = -1000; /* 100 us */ SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(tm, 5); }
+    else SwitchToThread();
+#else
+    struct timespec ts = { 0, 50000 };
+    nanosleep(&ts, NULL);
 #endif
 }
 
@@ -292,6 +320,9 @@ static void k_DelayThread(GuestCtx *c) { KThread *t = t_self; if (t) t->wait_kin
 static void k_WaitThreadEnd(GuestCtx *c) {
     KThread *t = kt_get((int32_t)ARG(0));
     if (!t) { RET(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
+    /* thid 0 / own uid would wait for ourselves forever; the Vita kernel rejects it (avPlayer Close waits on a
+     * never-created decoder thread slot == 0 when a movie was opened but never started) */
+    if (t == t_self) { RET(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID); return; }
     uint64_t dl = 0; int to = 0;
     pthread_mutex_lock(&g_klock);
     while (t->state == 1 && !(to = kwait(&t->cv, ARG(2), c, &dl))) {}

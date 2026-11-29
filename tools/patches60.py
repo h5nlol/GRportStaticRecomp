@@ -236,6 +236,52 @@ SANCTIONED_REWRITES = {
 }
 
 
+# Projectile-speed fixes (meta/projectile_timing.md).  Bullets move `pos += dir * speed` per logic frame (no dt) and the
+# homing bullets blend `vel = lerp(vel, to_target, h)` per frame, so Lua `bullet_speed` / `bullet_homing_rate` (per-frame
+# values authored at 30 fps) must be scaled by 30/fps when they are loaded (FUN_81072be0, the common shooter param
+# struct used by cannon/sky enemies).  Each rewrite re-uses a dead `vmov.f32 s1,s0` slot for `vmul.f32 s0,s0,s2` and
+# moves the constant of the following default into another slot (same total size, no flag/PC effects, VFP only).
+SANCTIONED_REWRITES.update({
+    0x81072D36: ("vmov.f32 s2, #2.500000e-01; vmov.f32 s1, s0",
+                 "vmov.f32 s2, #5.000000e-01; vmul.f32 s0, s0, s2",
+                 "vmov.f32 s2, #2.500000e-01; vmul.f32 s0, s0, s2"),
+    0x81072D4A: ("vmov.f32 s0, s2", "vmov.f32 s0, #2.500000e-01", "vmov.f32 s0, #2.500000e-01"),
+    0x81072D88: ("vmov.f32 s2, s17; vmov.f32 s1, s0",
+                 "vmov.f32 s2, #5.000000e-01; vmul.f32 s0, s0, s2",
+                 "vmov.f32 s2, #2.500000e-01; vmul.f32 s0, s0, s2"),
+    0x81072D9C: ("vmov.f32 s0, s2", "vmov.f32 s0, s17", "vmov.f32 s0, s17"),
+})
+
+# id -> (addr, size, new60_hex or ('movt', imm16), new120_hex or ('movt', imm16), what)
+EXTRA_PATCHES = [
+    ("s2x_proj_bullet_speed_scale_a", 0x81072D36, 8, "b6ee001a20ee010a", "b5ee001a20ee010a",
+     "FUN_81072be0 (common shooter params): bullet_speed Lua value (per-frame at 30 fps) *= 30/fps: s2=0.5 (0.25 @120), s0*=s2 in the dead vmov s1,s0 slot"),
+    ("s2x_proj_bullet_speed_scale_b", 0x81072D4A, 4, "b5ee000a", "b5ee000a",
+     "FUN_81072be0: bullet_size default 0.25 is now loaded directly (s2 became the speed scale)"),
+    ("s2x_proj_bullet_homing_scale_a", 0x81072D88, 8, "b6ee001a20ee010a", "b5ee001a20ee010a",
+     "FUN_81072be0: bullet_homing_rate (per-frame lerp factor) *= 30/fps (approx. 1-(1-h)^(30/fps)): s2=0.5 (0.25 @120), s0*=s2"),
+    ("s2x_proj_bullet_homing_scale_b", 0x81072D9C, 4, "b0ee680a", "b0ee680a",
+     "FUN_81072be0: attack_chance_min default now read from s17 directly (s2 became the homing scale)"),
+    ("s2x_proj_groundshoot_speed_811fe994", 0x811FE994, 4, ("movt", 0x3E19), ("movt", 0x3D99),
+     "FUN_811fdda4 (EnemyActionGroundShoot) pellet mode: bullet speed constant 0.3/frame -> 0.15 (60) / 0.075 (120)"),
+    ("s2x_proj_groundshoot_homing_811fe99e", 0x811FE99E, 4, ("movt", 0x3DCC), ("movt", 0x3D4C),
+     "FUN_811fdda4 pellet mode: bullet homing blend constant 0.2/frame -> 0.1 (60) / 0.05 (120)"),
+]
+
+
+def extra_entries(elf):
+    """Projectile-timing fixes appended to the timing.md-derived list (orig bytes are read from the ELF)."""
+    out = []
+    for pid, va, size, n60, n120, what in EXTRA_PATCHES:
+        orig = elf.read_va(va, size)
+        if orig is None:
+            raise ValueError(f"{pid}: {va:#x} not mapped")
+        new = bytes.fromhex(n60) if isinstance(n60, str) else enc_imm16(orig, n60[1])
+        out.append({"id": pid, "addr": va, "expected_size": size, "kind": "thumb_insn", "orig": orig.hex(),
+                    "new": new.hex(), "stage": 2, "what": what, "source": "meta/projectile_timing.md"})
+    return out
+
+
 def _thumb_modimm(val):
     """Thumb-2 modified-immediate encoding of val -> (i, imm3, imm8) or None (no replicated patterns needed)."""
     if val < 256:
@@ -666,6 +712,11 @@ def derive_120(p):
     n = p["new"]
     if pid == "s1_display_cap_flag":
         return n, p["what"]
+    if pid.startswith("s2x_proj_"):
+        for xid, _va, _sz, _n60, n120, what in EXTRA_PATCHES:
+            if xid == pid:
+                return (bytes.fromhex(n120) if isinstance(n120, str) else enc_imm16(o, n120[1])).hex(), what
+        raise KeyError(pid)
     if pid == "s1_master_dt_sec":
         return "8988083c", "DAT_81528280: Master dt (1/30 -> 1/120 s/frame)"
     if pid == "s1_master_fps_hz":
@@ -729,6 +780,7 @@ def build_120(patches, rejected, elf, md_thumb, md_arm, excluded_3d08):
 def main():
     elf = ElfImage(EBOOT_ELF)
     entries, excluded_3d08 = parse_timing_md(TIMING_MD)
+    entries += extra_entries(elf)
 
     md_thumb = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
     md_thumb.detail = True

@@ -1,5 +1,6 @@
 """Per-function C emission: control flow, conditions/IT, calls, flag liveness, symbolic compare folding."""
 import collections
+import re
 from capstone import arm as A
 from cfg import REGMAP, is_return_like, writes_pc, target_imm
 import ops_int
@@ -576,6 +577,30 @@ class FnEmitter:
                 else:
                     tail = self.spill() + ['rt_trap(c, 0x%08xu); /* decode failure / fell off */' % nxt, 'return;']
             body.append((a, lines + tail))
+        # Spin-wait protection: a backward branch whose loop body (linear region) contains no call/import/helper
+        # call can be turned by the C compiler into an infinite loop with the loads hoisted out (guest code that
+        # waits for another thread to change memory, e.g. Havok `while (job->state != 2);`). Mark such back-edges
+        # with GSPIN(): a compiler memory barrier (forces reloads) + bounded spin then host yield/backoff.
+        pos = {a: i for i, (a, _) in enumerate(body)}
+        self.uses_spin = False
+        for i, (a, lines) in enumerate(body):
+            for j, ln in enumerate(lines):
+                mm = re.search(r'goto L_([0-9a-f]{8});', ln)
+                if not mm:
+                    continue
+                t = int(mm.group(1), 16)
+                if t not in pos or pos[t] > i:
+                    continue
+                region = [x for _, ls in body[pos[t]:i + 1] for x in ls]
+                if any(re.search(r'\bf_[0-9a-f]{8}\(|rt_[a-z_]+\(|RELOAD_ALL|RT_GUEST_SETJMP', x) for x in region):
+                    continue
+                if not any(re.search(r'\bLDF?(8|16|32|64)\(', x) for x in region):
+                    continue    # no memory read in the loop: nothing the compiler could hoist
+                if any(re.search(r'\bST(8|16|32|64)\(|\bSTF(32|64)\(|STREX|\bW(8|16|32|64)\(', x) for x in region):
+                    lines[j] = ln.replace('goto L_%s;' % mm.group(1), '{ GBARRIER(); goto L_%s; }' % mm.group(1))
+                else:
+                    lines[j] = ln.replace('goto L_%s;' % mm.group(1), '{ GSPIN(spin); goto L_%s; }' % mm.group(1))
+                    self.uses_spin = True
         out = []
         fname = 'f_%08x' % f.addr
         out.append('void %s(GuestCtx *c) {' % fname)
@@ -596,6 +621,8 @@ class FnEmitter:
         if self.uses_exv:
             out.append('    uint64_t exv = 0;')
         out.append('    (void)npc; (void)fn; (void)fz; (void)fc; (void)fv;')
+        if self.uses_spin:
+            out.append('    uint32_t spin = 0;')
         if order and order[0] != f.addr:
             out.append('    goto %s;' % self.label(f.addr))
         for a, lines in body:

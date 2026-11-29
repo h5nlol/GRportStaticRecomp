@@ -13,10 +13,13 @@ std::atomic<bool> s_quit{ false }; bool s_running = false;
 uint32_t cb_bufs[8] = { 0 }; uint32_t cb_next = 0;
 uint64_t t0_us = 0;
 std::atomic<uint64_t> s_last_set_vc{ 0 }, s_prev_flip{ 0 };
+std::atomic<uint64_t> s_last_set_us{ 0 }, s_prev_flip_us{ 0 };   /* free-running (>60 Hz) pacing: wall time of the last SetFrameBuf / of the previous frame boundary */
+bool g_free = false;   /* >60 Hz: no vblank grid (a frame that misses its 8.3 ms slot is shown when ready instead of waiting for the next grid line: 60/40 fps quantisation); GXM_VBLANK_GRID=1 = old behaviour */
+uint64_t g_vhz = 60;   /* virtual vblank rate: 60 (Vita), 120 when GR_FRAMERATE >= 90 (the 120 fps patch set) */
 }
 std::atomic<uint64_t> g_present_us{ 0 }, g_vblank_wait_us{ 0 }, g_cb_us{ 0 }, g_gpuwait_us{ 0 }, g_idle_us{ 0 };
 
-uint32_t display_vcount() { return (uint32_t)(((rt_time_us() - t0_us) * 60ull) / 1000000ull); }
+uint32_t display_vcount() { return (uint32_t)(((rt_time_us() - t0_us) * g_vhz) / 1000000ull); }
 
 #ifdef _WIN32
 #include <windows.h>
@@ -42,10 +45,11 @@ static void *c_dbg = nullptr;
 /* sceDisplayWaitSetFrameBuf(): return when the most recently set frame buffer is on screen (next vblank after the set); no extra frame pacing.
  * (The game calls Multi(2) from the display callback and this one right after; treating it as another 1-vblank wait gave 3 vblanks/frame = 20 fps.) */
 void display_wait_displayed() {
+    if (g_free) return;   /* MAILBOX shows the frame immediately; the per-frame pacing is display_wait_vblank */
     uint64_t t0 = rt_time_us(), now_vc = display_vcount(), set_vc = s_last_set_vc.load();
     if (!set_vc || set_vc > now_vc) return;
     uint64_t eff = set_vc + 1;
-    if (now_vc < eff) sleep_until_us(t0_us + eff * 1000000ull / 60ull);
+    if (now_vc < eff) sleep_until_us(t0_us + eff * 1000000ull / g_vhz);
     g_vblank_wait_us += rt_time_us() - t0;
 }
 void display_wait_vblank(uint32_t n) {
@@ -53,12 +57,20 @@ void display_wait_vblank(uint32_t n) {
      * passed since the previous frame buffer flip. So the frame period is ceil(render/16.7ms) vblanks, at least n (30 fps cap for n = 2). */
     if (n == 0) n = 1;
     uint64_t t0 = rt_time_us();
+    if (g_free) {   /* frame boundary = previous boundary + n periods; late -> resync to now (no catch-up, no waiting for a grid line) */
+        const uint64_t per = 1000000ull / g_vhz, prev = s_prev_flip_us.load();
+        uint64_t target = prev ? prev + n * per : t0;
+        if (t0 < target) sleep_until_us(target); else target = t0;
+        s_prev_flip_us.store(target);
+        g_vblank_wait_us += rt_time_us() - t0;
+        return;
+    }
     uint64_t now_vc = display_vcount(), set_vc = s_last_set_vc.load(), prev = s_prev_flip.load();
     if (!set_vc || set_vc > now_vc) set_vc = now_vc;
     uint64_t eff = set_vc + 1;
-    if (prev + 8 < eff) prev = eff - n;                              /* far behind (or first frame): do not try to catch up */
+    if (prev + 8 * g_vhz / 60 < eff) prev = eff - n;                              /* far behind (or first frame): do not try to catch up */
     uint64_t target_vc = std::max<uint64_t>(prev + n, eff);
-    if (now_vc < target_vc) sleep_until_us(t0_us + target_vc * 1000000ull / 60ull);
+    if (now_vc < target_vc) sleep_until_us(t0_us + target_vc * 1000000ull / g_vhz);
     { static uint64_t nw = 0, sum = 0; static uint64_t lastt = 0; nw++; sum += target_vc - lastt; lastt = target_vc; if (getenv("GXM_PROFILE") && nw % 300 == 0) GXM_LOGI("vblank: %llu waits, n=%u, avg interval %.2f vblanks (set_vc %llu now_vc %llu prev %llu eff %llu)", (unsigned long long)nw, n, (double)sum / 300.0, (unsigned long long)set_vc, (unsigned long long)now_vc, (unsigned long long)prev, (unsigned long long)eff); if (nw % 300 == 0) sum = 0; }
     { static int dbg = 0; if (getenv("GXM_PROFILE") && dbg < 60 && now_vc > 900) { dbg++; GXM_LOGI("wait n=%u thread=%p set_vc=%llu now_vc=%llu prev=%llu eff=%llu -> target %llu (t=%llu us)", n, (void *)c_dbg, (unsigned long long)set_vc, (unsigned long long)now_vc, (unsigned long long)prev, (unsigned long long)eff, (unsigned long long)target_vc, (unsigned long long)(rt_time_us() - t0_us)); } }
     s_prev_flip.store(target_vc);
@@ -97,6 +109,7 @@ static void display_thread(GuestCtx *c) {
 
 void display_init() {
     t0_us = rt_time_us();
+    { const char *fr = getenv("GR_FRAMERATE"); int f = fr ? atoi(fr) : 0; g_vhz = f >= 90 ? 120 : 60; { const char *gr = getenv("GXM_VBLANK_GRID"); g_free = g_vhz > 60 && !(gr && atoi(gr)); } if (g_free) GXM_LOGI("120 Hz pacing: free-running (no vblank grid)"); if (g_vhz != 60) GXM_LOGI("virtual vblank: %u Hz", (unsigned)g_vhz); }
     uint32_t sz = std::max<uint32_t>(G.init.cb_data_size, 16);
     for (int i = 0; i < 8; i++) { cb_bufs[i] = rt_galloc(sz, 16); memset(H(cb_bufs[i]), 0, sz); }
     s_quit = false;

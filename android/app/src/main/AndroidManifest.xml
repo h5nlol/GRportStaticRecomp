@@ -24,6 +24,8 @@
 
     <application
         android:allowBackup="true"
+        android:appCategory="game"
+        android:isGame="true"
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -66,6 +68,22 @@
                 android:name="android.app.lib_name"
                 android:value="gravityport60" />
         </activity>
+        <activity
+            android:name=".Game120Activity"
+            android:process=":game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="gravityport120" />
+        </activity>
+
+        <!-- Game Mode / Game Dashboard: declare a performance mode (res/xml/game_mode_config.xml) -->
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -79,3 +79,29 @@ android/app/.cxx/
 meta/license_audit.md
 meta/aac_replacement.md
 meta/feedback_s25_1.md
+
+# --- Sony key material for the importer: NEVER commit (use keys_example.h as the template) ---
+android/app/src/main/cpp/import/keys_private.h
+
+# tester data, private notes, scratch (added 2026-11-29)
+meta/tester/
+meta/feedback_*.md
+meta/human_test_request.md
+meta/_*.log
+android/logs/
+android/jnilibs*/
+android/app/src/main/assets/
+*.mp4
+*.zip
+skiprun*/
+skiprun.sh
+mkrand.py
+mkearly.py
+batch*.sh
+build_speed_guest_fp.new.h
+*.png
+!android/app/src/main/res/**/*.png
+!android/icon/*.png
+skiprun_*.out
+mkscript.py
+memsample.ps1

@@ -58,3 +58,29 @@ Note: core's gheap logs one warning per failed AU allocation (thousands of lines
 - Input scripting (runtime/input/input.c), env GR_INPUT_SCRIPT, ';'-separated, times in seconds on the log clock:
   press:T0-T1:CROSS+START | tap:T:x,y | swipe:T:x0,y0>x1,y1:dur | stick:T0-T1:lx,ly[,rx,ry] | gyro:T0-T1:gx,gy,gz[,ax,ay,az]
   Works on top of whatever plat_get_input returns (so also with GR_AUTOTOUCH).
+
+## Round 4 (ATRAC9 fixed, input-scripted playthrough) - Nov 28
+- ATRAC9 ROOT CAUSE: frames inside a superframe are packed back to back with variable length; the game (FUN_8134fc92, decomp_014.c) advances its
+  source pointer by ctrl.inputEsSize per sceAudiodecDecode call (one FRAME per call), and adds its own ushort pad (struct+6) after the last frame
+  of a superframe. inputEsSize must be the bytes the decoder consumed for THAT frame (parsed length), plus on the last frame of a superframe the
+  unused tail of the fixed-size superframe (448 B here). The old fixed 112 B per frame and the old parsed length without tail both lost sync.
+  outputPcmSize is ignored by the game (it counts 256 samples/decode itself); maxEsSize = min(superframe,1024).
+  Also: if a frame starts a new superframe (superframe flag bit) while we think we are mid-superframe (game restarted a stream without
+  ClearContext) libatrac9 returns 0x82000000 -> we resync (IndexInSuperframe=0) and retry once; the hardware decoder resyncs on that flag too.
+  Result: 590 s desktop run (clean build, FAAD2) with ZERO "ATRAC9"/"Failed to decode" lines (before: one error at 86 s after 11798 frames;
+  before that: error after 1 frame). Realtime cutscene audio should now work on the phone too.
+- Input scripting works: GR_INPUT_SCRIPT taps (tap:T:0.9,0.9 every 6 s) advance the 'Meow' dialogue (paw icon) at ~285-320 s; the game then
+  enters free-roam in the starting alley (Kat + cat) at ~320 s (frame_t320 in meta/shots run2). Use GR_DUMP_DIR=<own dir> for frame dumps:
+  meta/shots is shared with other agents and frame_t* files there get deleted by them.
+## Blockers found (by owner)
+- core (threads/kernel/recomp): INTERMITTENT FULL HANG at ~317 s right after the Meow dialogue when the game loads demo ep01_01p / ComicDemo ep01_02c
+  (log: fios open /arc0/lua/Game/Demo/ep01_01p.evb at 303 s). GraviteMain waits on hkSem (Havok job semaphore) forever; both HavokWorkerThreads
+  stay 'running' with no import call for 80+ s (spinning in guest code at lr=814493a7 memcpy / 814496f5 fabsf region), SceGxmDisplayQueue
+  stops ("last import clock"). Happened 2 of 3 runs with the script variant that stops tapping at 312 s; the run that kept tapping until 400 s
+  passed. Suspect a guest spin-wait on plain loads (LD32 is a plain memcpy load, the C compiler at -O1 may hoist it out of a loop with no
+  calls) or a missing barrier/exclusive; fix would be in guest.h (relaxed-atomic/volatile loads) => full gen rebuild. Not fixed (out of media scope).
+- gxm: none seen blocking in the alley; frames look right (lit scene, character models). 30 fps with gen (not 60).
+- Input mapping (other agent): R1/stick behaviour not verified here.
+- Scripted gameplay verified (run5, 430 s, taps to 400 s + stick:335-350:128,0 forward, stick right, press R1): Kat runs through the alley, climbs
+  crates/stairs, camera follows; stick works. Hang did not occur in this run (so the Havok hang is intermittent). Float/R1 effect not conclusive
+  in the frames (character was blocked by crates); frames: build_media/shots/frame_t3*.png. 0 ATRAC9 lines in the log.

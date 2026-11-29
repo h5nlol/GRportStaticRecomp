@@ -1,6 +1,7 @@
 /* gxm_vk_draw.cpp - scenes, render targets, textures, pipelines and draw recording. */
 #include "gxm_vk_internal.h"
 #include <unordered_set>
+#include <unordered_map>
 #include <deque>
 #include <thread>
 #include <condition_variable>
@@ -25,8 +26,8 @@ struct PipeKey {
 struct PipeKeyHash { size_t operator()(const PipeKey &k) const { uint64_t h = 1469598103934665603ull; for (int i = 0; i < 10; i++) { h ^= k.w[i]; h *= 1099511628211ull; h ^= h >> 29; } return (size_t)h; } };
 std::unordered_map<PipeKey, VkPipeline, PipeKeyHash> s_pipes;
 size_t s_pipes_saved = 0;
-/* async pipeline creation: on drivers where a pipeline compile is slow (Adreno: 50-300 ms) the render thread would stall for every new state combination.
- * Mode: GXM_ASYNC_PIPELINES=0 never, =1 always, unset = automatic (switches on when the running average of synchronous compiles exceeds 25 ms).
+/* async pipeline creation: on drivers where a pipeline compile is slow (Adreno: 50-300 ms; desktop NVIDIA ~1-40 ms) the render thread would stall for every new state combination.
+ * Mode: GXM_ASYNC_PIPELINES=0 never, =1 always, unset = automatic (switches on when the running average (EMA 0.2) of synchronous compiles exceeds 70 ms after 10 samples).
  * While a pipeline is being built the draw is skipped (objects appear a few frames late on a cold pipeline cache only). */
 struct PipeJob {
     PipeKey key; VkPipelineShaderStageCreateInfo stg[2]; std::vector<VkVertexInputBindingDescription> binds; std::vector<VkVertexInputAttributeDescription> attrs;
@@ -41,8 +42,8 @@ std::mutex s_pj_mu; std::condition_variable s_pj_cv; std::deque<PipeJob *> s_pj_
 
 struct UbCache { uint32_t ptr = 0, size = 0; uint64_t hash = 0, off = ~0ull; };
 
-struct PC { uint32_t base[16]; float fb[4]; float zv[4]; };
-static_assert(sizeof(PC) == 96, "push constants");
+struct PC { uint32_t base[16]; float fb[4]; float zv[4]; float yv[4]; };   /* yv: HUD y offset / y-scale correction for the fragpos shaders (narrow aspects), zero = stock */
+static_assert(sizeof(PC) == 112, "push constants");
 
 struct Scene {
     bool active = false;
@@ -50,7 +51,10 @@ struct Scene {
     RImg *col = nullptr, *dep = nullptr; SurfaceDesc cd; DepthDesc ds;
     VkRenderPass rp = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; VkFormat cfmt = VK_FORMAT_UNDEFINED, dfmt = VK_FORMAT_UNDEFINED;
     bool has_stencil = false;
-    uint32_t vw = 0, vh = 0; float scale = 2.0f;
+    uint64_t anc_pend[8]; int anc_npend = 0;   /* widescreen HUD: unmeasured first-sight draws that had no earlier neighbour (resolved by the next measured draw) */
+    int anc_last = 0, anc_age = 99;   /* widescreen HUD: class of the last anchored draw and HUD draws since (cluster inheritance for draws without a measurable extent) */
+    bool tm_seen = false, cap_seen = false;   /* widescreen: a 3D composite (tone map) was drawn in this scene / a captured full-screen frame was blitted (pause menu) */
+    uint32_t vw = 0, vh = 0; float scale = 2.0f; float sx = 2.0f;   /* scale = host px per Vita px in y (and in x for 2D/HUD); sx = x scale of the bound target (wider for widescreen-widened 3D targets) */
     SyncObj *vsync = nullptr, *fsync = nullptr;
     bool dstore = false; bool fbf = false; VkImageView att_view = VK_NULL_HANDLE;
     uint64_t scene_id = 0; uint64_t pass_id = 0; int pass_draws = 0;
@@ -62,26 +66,46 @@ struct Scene {
     /* visibility */
     std::vector<WbJob> wb;
     struct Rc { int32_t x0, y0, x1, y1; }; std::vector<Rc> written;   /* scaled-pixel rects drawn in the current pass (for self-sampling hazard checks) */
-    int vis_cur = -1; std::vector<SubmitRec::VisRec> vis; uint32_t vis_buf = 0, vis_stride = 0; uint32_t vis_op = 0;
+    int vis_cur = -1, vis_resume = -1; std::vector<SubmitRec::VisRec> vis; uint32_t vis_buf = 0, vis_stride = 0; uint32_t vis_op = 0;
     int draws = 0;
-    struct UbRec { uint32_t gp, bytes; uint64_t off; }; std::vector<UbRec> ub_recs;   /* ring copies made in this pass (debug: GXM_UB_LATE) */
+    struct UbRec { uint32_t gp, bytes; uint64_t off; bool def; }; std::vector<UbRec> ub_recs;   /* ring copies made in this pass (debug: GXM_UB_LATE) */
     bool area_full = true; struct Rc2 { int32_t x0, y0, x1, y1; } area{ 0, 0, 0, 0 };   /* render area of the current pass (scaled pixels) when not the whole target */
     std::vector<Notification> pending_notifs;
+    std::vector<RImg *> dsamp;   /* depth images sampled directly in this scene (layout DEPTH_STENCIL_READ_ONLY until the scene ends) */
 };
 thread_local Scene S;
 
 uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t *b = (const uint8_t *)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h;
+    const uint8_t *b = (const uint8_t *)p; size_t i = 0;   /* 8 bytes per step (keys are in-process only) */
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, b + i, 8); h = (h ^ v) * 0x9FB21C651E98DF25ull; h ^= h >> 29; }
+    for (; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h;
 }
+/* uniform-buffer content hash: 8 independent multiply chains (xor, multiply by an odd constant is a bijection per step, so a differing word always changes its lane), ~8 bytes/cycle instead of one latency-bound chain */
 uint64_t hash_words(const uint8_t *p, size_t n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull; size_t i = 0;
-    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h ^= v; h *= 0xff51afd7ed558ccdull; h ^= h >> 32; }
+    const uint64_t M = 0x9FB21C651E98DF25ull;
+    uint64_t h0 = 0x243F6A8885A308D3ull, h1 = 0x13198A2E03707344ull, h2 = 0xA4093822299F31D0ull, h3 = 0x082EFA98EC4E6C89ull,
+             h4 = 0x452821E638D01377ull, h5 = 0xBE5466CF34E90C6Cull, h6 = 0xC0AC29B7C97C50DDull, h7 = 0x3F84D5B5B5470917ull;
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint64_t v[8]; memcpy(v, p + i, 64);
+        h0 = (h0 ^ v[0]) * M; h1 = (h1 ^ v[1]) * M; h2 = (h2 ^ v[2]) * M; h3 = (h3 ^ v[3]) * M;
+        h4 = (h4 ^ v[4]) * M; h5 = (h5 ^ v[5]) * M; h6 = (h6 ^ v[6]) * M; h7 = (h7 ^ v[7]) * M;
+    }
+    uint64_t h = h0 ^ (h1 * 3) ^ (h2 * 5) ^ (h3 * 7) ^ (h4 * 11) ^ (h5 * 13) ^ (h6 * 17) ^ (h7 * 19);
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h = (h ^ v) * M; h ^= h >> 29; }
     for (; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+    h ^= (uint64_t)n; h ^= h >> 32; h *= 0xff51afd7ed558ccdull; h ^= h >> 29;
     return h;
 }
 
 bool env_flag(const char *n, bool def) { const char *e = getenv(n); return e ? atoi(e) != 0 : def; }
+struct UbStat { std::atomic<uint64_t> n{0}, miss{0}, bytes{0}, mbytes{0}; }; UbStat g_ubs[2][8]; bool g_ubstat = getenv("GXM_UBSTAT") != nullptr;
 bool g_color_load = true, g_skip_missing = true; int g_trace = 0;
+bool g_vislog = getenv("GXM_VISLOG") != nullptr;   /* debug: log every occlusion query (state at begin, result at completion) */
+bool g_visforce = getenv("GXM_VIS_FORCE") != nullptr;   /* debug: every visibility test reports visible */
+int g_vis_hold = getenv("GXM_VIS_HOLD") ? atoi(getenv("GXM_VIS_HOLD")) : 2;   /* visibility results: zero results are held back as visible for this many consecutive cycles after the last visible one (0 = off) */
+bool g_no_ub_extent = getenv("GXM_NO_UB_EXTENT") != nullptr;   /* debug: ignore the shader JSON used_words (compare/copy the full declared container) */
+bool g_depth_direct = !getenv("GXM_DEPTH_COPY");   /* GXM_DEPTH_COPY=1: old path, copy depth textures through the ring */
 int g_ub_late = 0;   /* GXM_UB_LATE=1: count uniform buffers whose guest memory changed between the draw and the end of the pass; =2: also re-upload them (GPU-time read, as on the Vita) */
 bool g_render_area = false;   /* GXM_RENDER_AREA=1: passes started by a self-sampling split only cover the rectangle of the draw that caused it (cheaper load/store on tilers) */
 #define TRACE(...) do { if (g_trace) rt_log(RT_LOG_INFO, "GXMT: " __VA_ARGS__); } while (0)
@@ -124,11 +148,13 @@ static uint16_t f2h_wb(float f) {
 static void do_writeback(const WbJob &j) {
     const uint8_t *src = V.ring_ptr + j.ring_off; uint32_t bpp = fmt_bpp(j.fmt), pitch = j.vstride * bpp;
     uint32_t sw = (j.gfmt >> 20) & 3;   /* color swizzle4: 0 ABGR 1 ARGB 2 RGBA 3 BGRA (for the 4-component formats) */
-    for (uint32_t y = 0; y < j.vh; y++) {
-        uint32_t sy = std::min<uint32_t>((uint32_t)(y * j.scale), j.h - 1);
+    uint32_t ox = j.rw ? (uint32_t)(j.rx * j.scale) : 0, oy = j.rw ? (uint32_t)(j.ry * j.scale) : 0;   /* region copy: ring holds only [ox,ox+w) x [oy,oy+h) */
+    uint32_t y0 = j.rw ? j.ry : 0, y1 = j.rw ? j.ry + j.rh : j.vh, x0 = j.rw ? j.rx : 0, x1 = j.rw ? j.rx + j.rw : j.vw;
+    for (uint32_t y = y0; y < y1; y++) {
+        uint32_t sy = std::min<uint32_t>((uint32_t)(y * j.scale) - oy, j.h - 1);
         uint8_t *dst = g_gmem + j.addr + (uint64_t)y * pitch;
-        for (uint32_t x = 0; x < j.vw; x++) {
-            uint32_t sx = std::min<uint32_t>((uint32_t)(x * j.scale), j.w - 1);
+        for (uint32_t x = x0; x < x1; x++) {
+            uint32_t sx = std::min<uint32_t>((uint32_t)(x * j.scale) - ox, j.w - 1);
             const uint8_t *p = src + ((uint64_t)sy * j.w + sx) * bpp; uint8_t *d = dst + (uint64_t)x * bpp;
             switch (j.fmt) {
             case VK_FORMAT_R8G8B8A8_UNORM: {
@@ -145,15 +171,33 @@ static void do_writeback(const WbJob &j) {
     }
 }
 void vkd_complete_rec(SubmitRec &rec) {
-    { uint64_t t0 = rt_time_us(); for (auto &j : rec.wb) do_writeback(j); g_prof.wb_us += rt_time_us() - t0; }
+    for (auto &s : rec.subs) vkd_complete_rec(s);
+    { uint64_t t0 = rt_time_us(); for (auto &j : rec.wb) {
+        do_writeback(j);
+        if (j.rw && getenv("GXM_EXPO_DBG")) {   /* luma of the guest rect exactly as FUN_8115e4a4 computes it: rows 256..352, cols 512..544 */
+            static int n; if ((n++ % 120) == 0) { for (uint32_t ry0 : { 256u, 272u, 320u }) { uint64_t sum = 0; uint32_t mx = 0;
+                for (uint32_t y = ry0; y < ry0 + 16; y++) for (uint32_t x = 512; x < 544; x++) { uint32_t v; memcpy(&v, g_gmem + j.addr + (uint64_t)y * j.vstride * 4 + x * 4, 4); uint32_t l = (v & 0x3ff) * 0x72 + ((v & 0x3fffffff) >> 20) * 299 + ((v & 0xfffff) >> 10) * 0x24b; sum += l; mx = std::max(mx, l); }
+                rt_log(RT_LOG_INFO, "GXM: expo luma rows %u..%u: avg %.4f max %.4f", ry0, ry0 + 16, sum / 512.0 / 1.023e6, mx / 1.023e6); } } }
+    } g_prof.wb_us += rt_time_us() - t0; }
     if (rec.vis.empty() || rec.vis_slot < 0 || !rec.vis_buf) return;
     VkQueryPool qp = V.slots[rec.vis_slot].qpool;
+    /* one batched vkGetQueryPoolResults for the whole scene's query range (was one driver call per query: thousands per second) */
+    uint32_t qlo = ~0u, qhi = 0; for (auto &v : rec.vis) if (v.q != ~0u) { qlo = std::min(qlo, v.q); qhi = std::max(qhi, v.q); }
+    static thread_local std::vector<uint32_t> qres; bool qok = false;
+    if (qlo != ~0u && qhi < QUERY_MAX) { qres.assign(qhi - qlo + 1, 1); { /* no WAIT: the scene fence has signalled, so every query that was ended is available; one that was never ended (skipped draw inside the range) stays at its preset 1 = visible instead of blocking the completion thread */ VkResult qr = vkGetQueryPoolResults(V.dev, qp, qlo, qhi - qlo + 1, qres.size() * 4, qres.data(), 4, 0); qok = qr == VK_SUCCESS || qr == VK_NOT_READY; } }
+    static const int hold_n = getenv("GXM_VIS_HOLD") ? g_vis_hold : g_vis_hold * ((getenv("GR_FRAMERATE") ? atoi(getenv("GR_FRAMERATE")) : 0) >= 90 ? 4 : 1);   /* default hold is counted in cycles: scale with the frame rate (2 cycles = 33 ms at 60 fps; 120 fps needs 4 for the same time) */
     for (auto &v : rec.vis) {
         uint32_t r = 1;
-        if (v.q != ~0u && vkGetQueryPoolResults(V.dev, qp, v.q, 1, 4, &r, 4, VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) r = 1;
+        if (v.q != ~0u && qok) r = qres[v.q - qlo];
+        if (g_visforce) r = 1;
+        if (hold_n > 0 && v.idx < 8192 && !v.cont) {   /* temporal hysteresis: a test that flips to 0 for a cycle or two (camera edge, result latency) keeps reporting visible; hiding is delayed, showing never is */
+            static std::unordered_map<uint32_t, std::vector<uint8_t>> hold; static thread_local uint32_t hb = ~0u; static thread_local std::vector<uint8_t> *hp = nullptr; if (hb != rec.vis_buf || !hp) { hp = &hold[rec.vis_buf]; if (hp->empty()) hp->assign(8192, 0); hb = rec.vis_buf; } auto &h = *hp;
+            if (r) h[v.idx] = (uint8_t)hold_n; else if (h[v.idx]) { h[v.idx]--; r = 1; }
+        }
         g_prof.vis_total++; if (!r) g_prof.vis_zero++;
+        if (g_vislog) rt_log(RT_LOG_INFO, "VISR slot %d q %u idx %u op %x result %u buf %08x", rec.vis_slot, v.q, v.idx, v.op, r, rec.vis_buf);
         uint32_t *dst = (uint32_t *)(g_gmem + rec.vis_buf + v.idx * 4);
-        if (v.op == 0x00040000u) *dst = r; else *dst = *dst + r;
+        if (v.op == 0x00040000u && !v.cont) *dst = r; else *dst = *dst + r;
     }
 }
 void vk_set_notification(uint32_t addr, uint32_t value) { if (addr) memcpy(g_gmem + addr, &value, 4); }
@@ -224,7 +268,9 @@ static VkRenderPass get_rp(VkFormat c, VkFormat d, int cl, int dl, bool dstore, 
     s_rps[key] = rp; return rp;
 }
 
+static uint64_t g_rt_gen = 1;   /* bumped whenever V.colors gains/loses a surface (retire_rimg, new surface): invalidates the find_rt cache */
 static void retire_rimg(RImg *r) {
+    g_rt_gen++;
     for (auto &c : r->crops) vkc_retire_image(c.img, c.view, VK_NULL_HANDLE, c.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
     vkc_retire_image(r->img, r->view, r->view_srgb, r->mem, VK_NULL_HANDLE, VK_NULL_HANDLE); delete r;
 }
@@ -234,7 +280,17 @@ static uint32_t fmt_bpp(VkFormat f) {
 /* find the render target containing guest address addr (the game may sample a sub-rectangle of a surface).
  * Deterministic (independent of hash-map iteration order, which differs between libstdc++ and libc++): an exact base address wins, otherwise the surface
  * with the greatest base address below addr whose extent covers it. Surfaces not rendered for ~10 s are ignored: the game reuses their memory for real textures. */
-static RImg *find_rt(uint32_t addr, uint32_t *x0, uint32_t *y0) {
+static RImg *find_rt_slow(uint32_t addr, uint32_t *x0, uint32_t *y0);
+static RImg *find_rt(uint32_t addr, uint32_t *x0, uint32_t *y0) {   /* small direct-mapped cache in front of the (map-walking) search; entries also expire every 32 presented frames (stale-surface rule) */
+    struct E { uint32_t addr; uint64_t gen; RImg *r; uint32_t x0, y0; };
+    static E cache[64];
+    const uint64_t gen = (g_rt_gen << 20) ^ (V.frame >> 5);
+    E &e = cache[(addr >> 4) * 2654435761u >> 26];
+    if (e.addr == addr && e.gen == gen) { *x0 = e.x0; *y0 = e.y0; return e.r; }
+    RImg *r = find_rt_slow(addr, x0, y0);
+    e.addr = addr; e.gen = gen; e.r = r; e.x0 = *x0; e.y0 = *y0; return r;
+}
+static RImg *find_rt_slow(uint32_t addr, uint32_t *x0, uint32_t *y0) {
     *x0 = *y0 = 0;
     auto it = V.colors.find(addr); if (it != V.colors.end()) return it->second;
     RImg *best = nullptr; uint32_t best_base = 0;
@@ -251,8 +307,8 @@ static RImg *find_rt(uint32_t addr, uint32_t *x0, uint32_t *y0) {
 }
 /* copy [x0,y0,w,h] (Vita pixels) of r into a standalone image; the copy is refreshed once per scene (recorded in the upload command buffer) */
 static VkImageView get_crop(RImg *r, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
-    const float sc = V.scale;
-    uint32_t sx = (uint32_t)(x0 * sc), sy = (uint32_t)(y0 * sc), sw = std::min<uint32_t>((uint32_t)ceilf(w * sc), r->w - std::min(sx, r->w)), sh = std::min<uint32_t>((uint32_t)ceilf(h * sc), r->h - std::min(sy, r->h));
+    const float sc = r->sy, scx = r->sx;
+    uint32_t sx = (uint32_t)(x0 * scx), sy = (uint32_t)(y0 * sc), sw = std::min<uint32_t>((uint32_t)ceilf(w * scx), r->w - std::min(sx, r->w)), sh = std::min<uint32_t>((uint32_t)ceilf(h * sc), r->h - std::min(sy, r->h));
     if (!sw || !sh) return VK_NULL_HANDLE;
     Crop *cp = nullptr;
     for (auto &c : r->crops) if (c.x0 == x0 && c.y0 == y0 && c.w == w && c.h == h) cp = &c;
@@ -284,8 +340,16 @@ static VkImageView get_crop(RImg *r, uint32_t x0, uint32_t y0, uint32_t w, uint3
     }
     return cp->view;
 }
+/* widescreen: only the 3D scene targets (main HDR/final/capture/depth 720x408, half-res 360x204) are widened; everything else (bloom atlas, shadow/occlusion maps,
+ * ComicDemo mask) keeps its stock shape. The guest keeps seeing the Vita sizes/strides. */
+static bool wide_target(uint32_t vw, uint32_t vh) { return g_wide_aspect > 0.0f && ((vw == 720 && vh == 408) || (vw == 360 && vh == 204)); }
+static void scaled_dims(uint32_t vw, uint32_t vh, uint32_t *w, uint32_t *h, float *sx) {
+    *h = (uint32_t)ceilf(vh * V.scale);
+    if (wide_target(vw, vh)) { *w = (uint32_t)(((uint64_t)vw * vkc_wide_full_w() + 360) / 720); *sx = (float)*w / (float)vw; }
+    else { *w = (uint32_t)ceilf(vw * V.scale); *sx = V.scale; }
+}
 static RImg *get_color_img(const SurfaceDesc &cd) {
-    uint32_t w = (uint32_t)ceilf(cd.width * V.scale), h = (uint32_t)ceilf(cd.height * V.scale);
+    uint32_t w, h; float isx; scaled_dims(cd.width, cd.height, &w, &h, &isx);
     VkFormat fmt = color_format_for(cd.format);
     uint32_t want_gamma = (cd.gamma && fmt == VK_FORMAT_R8G8B8A8_UNORM && vkc_format_ok(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) ? 1u : 0u;
     auto it = V.colors.find(cd.data);
@@ -296,13 +360,13 @@ static RImg *get_color_img(const SurfaceDesc &cd) {
     }
     RImg *r = vkc_create_rimg(cd.data, w, h, fmt, false, false, fmt == VK_FORMAT_R8G8B8A8_UNORM && vkc_format_ok(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
     if (!r) return nullptr;
-    r->ggamma = want_gamma;
-    r->vw = cd.width; r->vh = cd.height; r->vstride = cd.stride ? cd.stride : cd.width; r->gfmt = cd.format; r->gtype = cd.type; V.colors[cd.data] = r;
+    r->ggamma = want_gamma; r->sx = isx; r->sy = V.scale;
+    r->vw = cd.width; r->vh = cd.height; r->vstride = cd.stride ? cd.stride : cd.width; r->gfmt = cd.format; r->gtype = cd.type; V.colors[cd.data] = r; g_rt_gen++;
     GXM_LOGD("color target 0x%08x %ux%u (scaled %ux%u) fmt %d", cd.data, cd.width, cd.height, w, h, (int)fmt);
     return r;
 }
 static RImg *get_depth_img(const DepthDesc &ds, uint32_t vw, uint32_t vh, bool *stencil) {
-    uint32_t w = (uint32_t)ceilf(vw * V.scale), h = (uint32_t)ceilf(vh * V.scale);
+    uint32_t w, h; float isx; scaled_dims(vw, vh, &w, &h, &isx);
     VkFormat fmt = depth_format_for(ds.format, stencil);
     uint32_t addr = ds.depth_data ? ds.depth_data : ds.stencil_data;
     uint32_t key = addr ^ (w * 2654435761u) ^ (h * 40503u) ^ (uint32_t)fmt;
@@ -310,10 +374,24 @@ static RImg *get_depth_img(const DepthDesc &ds, uint32_t vw, uint32_t vh, bool *
     if (it != V.depths.end()) return it->second;
     RImg *r = vkc_create_rimg(key, w, h, fmt, true, *stencil);
     if (!r) return nullptr;
-    r->vw = vw; r->vh = vh; V.depths[key] = r;
+    r->sx = isx; r->sy = V.scale; r->vw = vw; r->vh = vh; V.depths[key] = r;
     if (ds.depth_data) V.depth_by_addr[ds.depth_data] = { r, 0 };
     if (ds.stencil_data && *stencil && ds.stencil_data != ds.depth_data) V.depth_by_addr[ds.stencil_data] = { r, 1 };
     return r;
+}
+
+/* widescreen: the game's projection aspect is one float (CameraView.aspect, pointed to by the guest global at 0x8168cce8, written once at boot with 16/9 by FUN_81157210
+ * and only read afterwards: widescreen_plan.md 1.2, verified against the ELF). Overwrite it with the aspect of the widened targets so horizontal FOV grows (Hor+; vertical FOV is
+ * kept) - the projection matrix, the CPU frustum planes (derived from the inverted ViewProj) and the occlusion test all follow automatically. */
+static void wide_sync_camera() {
+    if (g_wide_aspect <= 0.0f || !g_gmem) return;
+    uint32_t va; memcpy(&va, H(0x8168cce8u), 4);
+    if (!va || (va & 3) || va < 0x80000000u) return;
+    float want = (float)vkc_wide_full_w() / (float)ceilf(408.0f * V.scale), cur; memcpy(&cur, H(va), 4);
+    if (cur == want) return;
+    if (!(cur > 1.0f && cur < 3.6f)) return;   /* not a camera aspect: do not touch */
+    memcpy(H(va), &want, 4);
+    static bool once = false; if (!once) { once = true; GXM_LOGI("widescreen: camera aspect at 0x%08x %.4f -> %.4f", va, cur, want); }
 }
 
 /* ================================================================================================ */
@@ -334,7 +412,7 @@ static void begin_pass(bool continued, const Scene::Rc *area = nullptr) {
     /* depth-only scenes (shadow maps) render into a hidden colour target nobody reads: no load/store traffic */
     const bool hidden = (S.cd.data >> 28) == 0xFu;
     if (hidden) { cl = LOP_DONT_CARE; cinit = false; }
-    else if (continued) { cl = LOP_LOAD; cinit = true; } else cl = col->valid ? (g_color_load ? LOP_LOAD : LOP_DONT_CARE) : LOP_CLEAR;
+    else if (continued) { cl = LOP_LOAD; cinit = true; } else cl = col->valid ? (g_color_load ? LOP_LOAD : (col->sx != col->sy ? LOP_CLEAR : LOP_DONT_CARE)) : LOP_CLEAR;   /* widened targets: clear (the wings are never written when only the 16:9 HUD is drawn) */
     int dl = LOP_DONT_CARE; bool dinit = false; VkClearValue clears[2]{};
     clears[0].color = { { 0, 0, 0, 1 } };
     if (dep) {
@@ -372,14 +450,23 @@ bool vk_begin_scene(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &cd, co
 }
 /* The game renders from several threads (DrawThread, Gfx::VisibilityTestThread) with different contexts. The backend keeps one global scene state and one recording
  * slot, so scenes are serialised: BeginScene takes this lock, EndScene releases it (the GPU executes scenes serially on the Vita anyway). */
+/* widescreen: comic / dialogue / pause screens are one 16:9 UI block. g_comic_t = log time (s) of the last scene rendered into the ComicDemo mask target (C5, 960x544 at 0x71400000), g_cap_t = last captured-frame blit
+ * (pause / Kaiwa dim copy). While either is recent the whole display scene is a UI screen: no edge anchoring, no wing markers, no camera-projected-UI path (those classify per draw by measured extent and flipped between frames) */
+static double g_comic_t = -1e9, g_cap_t = -1e9;
+static const double WIDE_UI_HOLD = 0.35;
+static double wide_now() { return rt_time_us() / 1000000.0; }
+static bool wide_ui_screen() { double t = wide_now(); return t - g_comic_t < WIDE_UI_HOLD || t - g_cap_t < WIDE_UI_HOLD; }
 bool vk_begin_scene_impl(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &cd, const DepthDesc &ds, SyncObj *vsync, SyncObj *fsync) {
     (void)rt;
     if (!V.dev) return false;
+    if (cd.width == 960 && cd.height == 544 && cd.data == 0x71400000u) g_comic_t = wide_now();
     if (cd.data == 0x70000000u || cd.data == 0x70140000u || cd.data == 0x70280000u) { extern void gxm_debug_dump_targets(uint64_t); gxm_debug_dump_targets(V.frame); }   /* debug: dump when the final (display) scene starts */
     S = Scene();
     S.ctx = &c; S.cd = cd; S.ds = ds; S.vsync = vsync; S.fsync = fsync; S.vw = cd.width; S.vh = cd.height; S.scale = V.scale; S.scene_id = ++V.epoch;
     S.col = get_color_img(cd);
     if (!S.col) { GXM_LOGE("cannot create color target"); return false; }
+    S.sx = S.col->sx;
+    wide_sync_camera();
     S.cfmt = S.col->ggamma ? VK_FORMAT_R8G8B8A8_SRGB : S.col->fmt;
     if (ds.valid) {
         bool st = false; S.dep = get_depth_img(ds, cd.width, cd.height, &st); S.has_stencil = st;
@@ -395,6 +482,7 @@ bool vk_begin_scene_impl(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &c
     return true;
 }
 
+static bool g_expo_wb = !getenv("GXM_EXPOSURE_WB") || atoi(getenv("GXM_EXPOSURE_WB")) != 0;
 static int wb_mode() { static int m = [] { const char *e = getenv("GXM_WRITEBACK"); return !e ? 0 : !strcmp(e, "all") ? 2 : atoi(e);   /* default OFF: no evidence the game reads render targets on the CPU, and it changes timing */ }(); return m; }
 static bool wb_supported(RImg *r) {
     if (r->gtype != 0) return false;   /* only LINEAR surfaces */
@@ -402,9 +490,20 @@ static bool wb_supported(RImg *r) {
 }
 static void end_pass_and_submit(std::vector<Notification> &&notifs, bool final_scene) {
     Slot &sl = V.slots[g_cur_slot];
+    S.vis_resume = final_scene ? -1 : S.vis_cur;   /* a test cut by a mid-scene split continues in the next piece */
     if (S.vis_cur >= 0) { if (S.vis.back().q != ~0u) vkCmdEndQuery(sl.cb, sl.qpool, (uint32_t)(S.vis.back().q)); S.vis_cur = -1; }
     vkCmdEndRenderPass(sl.cb);
-    if (final_scene && wb_mode() && (S.cd.data >> 28) != 0xFu && wb_supported(S.col) && (wb_mode() == 2 || (!S.col->is_display && (uint64_t)S.col->vw * S.col->vh <= 400000))) {
+    if (final_scene && !S.dsamp.empty()) {   /* depth images sampled directly in this scene go back to the attachment layout the render passes expect */
+        std::vector<VkImageMemoryBarrier> bb;
+        for (RImg *r : S.dsamp) {
+            VkImageMemoryBarrier b; vkc_fill_image_barrier(b, r->img, VK_IMAGE_ASPECT_DEPTH_BIT | (r->stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            bb.push_back(b);
+        }
+        vkCmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, (uint32_t)bb.size(), bb.data());
+        S.dsamp.clear();
+    }
+    if (final_scene && wb_mode() && S.col->sx == S.col->sy && (S.cd.data >> 28) != 0xFu && wb_supported(S.col) && (wb_mode() == 2 || (!S.col->is_display && (uint64_t)S.col->vw * S.col->vh <= 400000))) {
         RImg *r = S.col; uint32_t bpp = fmt_bpp(r->fmt); uint64_t off;
         if (vkc_ring_alloc((uint64_t)r->w * r->h * bpp, 16, &off)) {
             VkImageMemoryBarrier b; vkc_fill_image_barrier(b, r->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -416,9 +515,27 @@ static void end_pass_and_submit(std::vector<Notification> &&notifs, bool final_s
             S.wb.push_back({ off, r->w, r->h, r->vw, r->vh, r->vstride, r->gfmt, r->key, r->fmt, S.scale });
         }
     }
+    /* auto-exposure: the game reads the previous frame's luminance block (32x16 at (512,320) of the 768x384 U2U10U10U10 bloom/exposure atlas) on the CPU (FUN_8115e4a4);
+     * without this copy the guest sees zeros, the exposure stays at its start value (x5) and bright areas wash out to white. Only that rect (plus margin: 96x96 px around it, the exact rows are not certain) is copied. GXM_EXPOSURE_WB=0 disables. */
+    if (final_scene && S.col->fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) { static int once; if (once++ < 6) GXM_LOGI("expo-wb candidate: %ux%u (vita %ux%u) gtype %u sx %.2f sy %.2f wb_mode %d", S.col->w, S.col->h, S.col->vw, S.col->vh, S.col->gtype, S.col->sx, S.col->sy, wb_mode()); }
+    { static int dbg = 0; if (final_scene && getenv("GXM_EXPO_DBG") && dbg < 40 && (uint64_t)S.col->vw * S.col->vh <= 400000 && !S.col->is_display) { dbg++; GXM_LOGI("expo-dbg: target vw %u vh %u w %u h %u fmt %d gtype %u sx %.2f sy %.2f key %08x", S.col->vw, S.col->vh, S.col->w, S.col->h, (int)S.col->fmt, S.col->gtype, S.col->sx, S.col->sy, S.col->key); } }
+    if (final_scene && !wb_mode() && g_expo_wb && S.col->fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && S.col->gtype == 0 && S.col->vw == 768 && S.col->vh == 384 && S.col->sx == S.col->sy) {
+        RImg *r = S.col; static uint32_t rx = 480, ry = 256, rw = 96, rh = 96; static bool rinit; if (!rinit) { rinit = true; if (const char *e = getenv("GXM_EXPO_RECT")) sscanf(e, "%u,%u,%u,%u", &rx, &ry, &rw, &rh); } float sc = r->sx;
+        uint32_t ox = (uint32_t)(rx * sc), oy = (uint32_t)(ry * sc), ex = std::min<uint32_t>((uint32_t)((rx + rw) * sc + 0.999f), r->w), ey = std::min<uint32_t>((uint32_t)((ry + rh) * sc + 0.999f), r->h);
+        uint64_t off;
+        if (ex > ox && ey > oy && vkc_ring_alloc((uint64_t)(ex - ox) * (ey - oy) * 4, 16, &off)) {
+            VkImageMemoryBarrier b; vkc_fill_image_barrier(b, r->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            vkCmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            VkBufferImageCopy rg{}; rg.bufferOffset = off; rg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; rg.imageOffset = { (int32_t)ox, (int32_t)oy, 0 }; rg.imageExtent = { ex - ox, ey - oy, 1 };
+            vkCmdCopyImageToBuffer(sl.cb, r->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, V.ring, 1, &rg);
+            vkc_fill_image_barrier(b, r->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+            vkCmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            WbJob wj{ off, ex - ox, ey - oy, r->vw, r->vh, r->vstride, r->gfmt, r->key, r->fmt, sc }; wj.rx = rx; wj.ry = ry; wj.rw = rw; wj.rh = rh; S.wb.push_back(wj);
+        }
+    }
     S.col->rendered_frame = V.frame;
     if (g_ub_late) {
-        for (auto &u : S.ub_recs) { g_prof.ub_checked++; uint8_t *dst = V.ring_ptr + (u.off % RING_BYTES); if (memcmp(dst, H(u.gp), u.bytes) != 0) { g_prof.ub_late++; if (g_ub_late >= 2) memcpy(dst, H(u.gp), u.bytes); } }
+        for (auto &u : S.ub_recs) { g_prof.ub_checked++; uint8_t *dst = V.ring_ptr + (u.off % RING_BYTES); if (memcmp(dst, H(u.gp), u.bytes) != 0) { (u.def ? g_prof.ub_late_def : g_prof.ub_late)++; if (g_ub_late >= 2) memcpy(dst, H(u.gp), u.bytes); } }
     }
     S.ub_recs.clear();
     std::vector<SyncObj *> syncs;
@@ -430,8 +547,10 @@ static void end_pass_and_submit(std::vector<Notification> &&notifs, bool final_s
     }
 }
 
+static bool is_display_target();
 void vk_end_scene(Ctx &c, const Notif &vn, const Notif &fn) {
     std::lock_guard<std::recursive_mutex> lk(g_be_mu);
+    if (S.active && g_wide_aspect > 0.0f && S.sx != S.scale && is_display_target()) g_wide_ui_full = (S.tm_seen && !S.cap_seen && !wide_ui_screen()) ? 1 : 0;   /* touch mapping: 3D screen vs centred-16:9 UI screen */
     if (!S.active) return; uint64_t t0 = rt_time_us(); struct E { uint64_t t0; ~E() { g_prof.end_us += rt_time_us() - t0; } } eg{ t0 };
     std::vector<Notification> n;
     if (vn.address) n.push_back({ vn.address, vn.value });
@@ -527,15 +646,22 @@ void vk_invalidate_range(uint32_t addr, uint32_t size) {
     }
 }
 
+static std::unordered_set<uint64_t> s_dyn_tex;   /* texture keys whose guest content changed at least once */
 static TexEntry *tex_get(const TexInfo &t) {
     uint64_t key = tex_key(t);
     TexEntry *e = nullptr;
     auto it = V.textures.find(key);
     if (it != V.textures.end()) e = it->second;
     if (e && e->epoch != S.scene_id) {
-        uint64_t th0 = rt_time_us(); uint64_t h = tex_hash_guest(t); g_prof.hash_us += rt_time_us() - th0;
-        if (h == e->hash) e->epoch = S.scene_id;
-        else { vkc_retire_image(e->img, e->view, e->view_cube, e->mem, VK_NULL_HANDLE, VK_NULL_HANDLE); V.tex_bytes -= e->bytes; delete e; V.textures.erase(it); e = nullptr; }
+        /* the guest content hash is re-checked once per scene, with back-off: a texture that was unchanged for several checks in a row is trusted for a few presented frames
+         * (textures whose content was ever seen to change - dynamic ones - are always checked) */
+        if (e->stable >= 3 && V.frame < e->recheck_at) e->epoch = S.scene_id;
+        else {
+        uint64_t th0 = rt_time_us(); uint64_t h = tex_hash_guest(t); uint64_t thd = rt_time_us() - th0; g_prof.hash_us += thd;
+        if (g_ubstat) { static std::atomic<uint64_t> n{0}, us{0}, chg{0}, bytes{0}; n++; us += thd; bytes += e->size; if (h != e->hash) chg++; if ((n % 20000) == 0) GXM_LOGI("texhash: n=%llu us=%llu avg=%.1fus changed=%llu avgBytes=%llu textures=%zu", (unsigned long long)n.load(), (unsigned long long)us.load(), (double)us.load() / n.load(), (unsigned long long)chg.load(), (unsigned long long)(bytes.load() / n.load()), V.textures.size()); }
+        if (h == e->hash) { e->epoch = S.scene_id; if (e->stable < 1000) e->stable++; e->recheck_at = V.frame + (s_dyn_tex.count(key) ? 0 : e->stable >= 12 ? 12 : e->stable >= 6 ? 6 : e->stable >= 3 ? 3 : 0); }
+        else { s_dyn_tex.insert(key); vkc_retire_image(e->img, e->view, e->view_cube, e->mem, VK_NULL_HANDLE, VK_NULL_HANDLE); V.tex_bytes -= e->bytes; delete e; V.textures.erase(it); e = nullptr; }
+        }
     }
     if (e) { e->last_use = S.scene_id; return e->bad ? nullptr : e; }
 
@@ -599,12 +725,24 @@ static TexEntry *tex_get(const TexInfo &t) {
 }
 
 /* depth/stencil buffers sampled as textures: copy the aspect into a color image (once per scene, recorded in the upload command buffer) */
-static VkImageView get_depth_tap(RImg *r, int which, uint32_t swz) {
+static VkImageView get_depth_tap(RImg *r, int which, uint32_t swz, VkImageLayout *lay) {
     DepthTap &tp = r->taps[which];
     VkFormat fmt = which ? VK_FORMAT_R8_UNORM : (r->fmt == VK_FORMAT_D16_UNORM ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT);
     uint32_t bpp = which ? 1 : (fmt == VK_FORMAT_R16_UNORM ? 2 : 4);
     if (r == S.dep || !r->valid) return VK_NULL_HANDLE;
     Slot &sl = V.slots[g_cur_slot];
+    /* direct sampling of the depth aspect (no copy): the image goes to DEPTH_STENCIL_READ_ONLY_OPTIMAL for the rest of the scene (barrier in the upload command buffer, back to
+     * ATTACHMENT_OPTIMAL after the last pass of the scene). Stencil (needs a uint sampler) and formats without sampled-image support keep the copy path. */
+    if (!which && g_depth_direct && r->view2 && vkc_format_ok(r->fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        if (tp.scene != S.scene_id) {
+            tp.scene = S.scene_id; S.dsamp.push_back(r); g_prof.tap_direct++;
+            const VkImageAspectFlags all = VK_IMAGE_ASPECT_DEPTH_BIT | (r->stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+            VkImageMemoryBarrier b; vkc_fill_image_barrier(b, r->img, all, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            vkCmdPipelineBarrier(vkc_ucb(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
+        *lay = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL; return r->view2;
+    }
     if (!tp.img) {
         VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO }; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = { r->w, r->h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -637,7 +775,7 @@ static VkImageView get_depth_tap(RImg *r, int which, uint32_t swz) {
     return tp.view;
 }
 
-struct Bound { VkImageView view; VkSampler samp; };
+struct Bound { VkImageView view; VkSampler samp; uint64_t layout = 0; };   /* layout 0 = SHADER_READ_ONLY_OPTIMAL */
 
 static Bound resolve_tex(const uint32_t cw[4], bool want_cube, bool *used_dummy) {
     Bound b{ V.dummy_view[want_cube ? 1 : 0], V.dummy_samp };
@@ -659,9 +797,9 @@ static Bound resolve_tex(const uint32_t cw[4], bool want_cube, bool *used_dummy)
     if (!t.cube) {
         auto di = V.depth_by_addr.find(t.data);
         if (di != V.depth_by_addr.end()) {
-            VkImageView dv = get_depth_tap(di->second.first, di->second.second, t.swz);
+            VkImageLayout dlay = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; VkImageView dv = get_depth_tap(di->second.first, di->second.second, t.swz, &dlay);
             if (g_trace) { static std::unordered_map<uint32_t, int> seen; if (!seen[t.data]++) TRACE("depth/stencil-as-texture 0x%08x (%s) base 0x%x swz %u %ux%u -> %s", t.data, di->second.second ? "stencil" : "depth", t.base, t.swz, t.width, t.height, dv ? "copied" : "UNAVAILABLE (not stored/valid)"); }
-            if (dv) { if (used_dummy) *used_dummy = false; b.view = dv; b.samp = get_sampler(t, 1, false); return b; }
+            if (dv) { if (used_dummy) *used_dummy = false; b.view = dv; b.samp = get_sampler(t, 1, false); b.layout = dlay == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? 0 : (uint64_t)dlay; return b; }
         }
     }
     TexEntry *e = tex_get(t);
@@ -673,7 +811,16 @@ static Bound resolve_tex(const uint32_t cw[4], bool want_cube, bool *used_dummy)
 }
 
 static VkDescriptorSet get_texture_set_slow(Ctx &c, Program *vprog, Program *fprog, bool fetch);
+static VkDescriptorSet get_texture_set_q(Ctx &c, Program *vprog, Program *fprog, bool fetch);
 static VkDescriptorSet get_texture_set(Ctx &c, Program *vprog, Program *fprog, bool fetch) {
+    /* memo of the previous call: nothing relevant changed (no sceGxmSet*Texture since, same programs, same pass) -> same set, no key hashing / map lookup */
+    auto &m = c.tmemo; uint64_t att = 0; memcpy(&att, &S.att_view, sizeof S.att_view);
+    if (m.set && m.gen == c.tex_gen && m.vp == vprog && m.fp == fprog && m.fetch == (int)fetch && m.pass == S.pass_id && m.att == att) { VkDescriptorSet o; memcpy(&o, &m.set, sizeof o); return o; }
+    VkDescriptorSet r = get_texture_set_q(c, vprog, fprog, fetch);
+    if (r) { m.vp = vprog; m.fp = fprog; m.fetch = fetch; m.pass = S.pass_id; m.att = att; m.gen = c.tex_gen; m.set = 0; memcpy(&m.set, &r, sizeof r); } else m.set = 0;
+    return r;
+}
+static VkDescriptorSet get_texture_set_q(Ctx &c, Program *vprog, Program *fprog, bool fetch) {
     uint64_t qk = 0xcbf29ce484222325ull;
     {   /* quick key: raw texture control words of the used units + masks + pass identity */
         uint32_t m[4] = { vprog ? vprog->tex_used : 0, fprog ? fprog->tex_used : 0, vprog ? vprog->cube_mask : 0, fprog ? fprog->cube_mask : 0 };
@@ -708,7 +855,7 @@ static VkDescriptorSet get_texture_set_slow(Ctx &c, Program *vprog, Program *fpr
     if (vkAllocateDescriptorSets(V.dev, &ai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;   /* pool exhausted: caller splits */
     VkDescriptorImageInfo ii[33]; VkWriteDescriptorSet w[33];
     for (int i = 0; i < 32; i++) {
-        ii[i] = { bs[i].samp, bs[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        ii[i] = { bs[i].samp, bs[i].view, bs[i].layout ? (VkImageLayout)bs[i].layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         w[i] = VkWriteDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; w[i].dstSet = ds; w[i].dstBinding = (uint32_t)i; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[i].pImageInfo = &ii[i];
     }
     uint32_t nw = 32;
@@ -836,7 +983,9 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
         for (PipeJob *j : done) { s_pipes[j->key] = j->result; s_pending.erase(j->key); g_prof.pipes++; V.pipe_count++; delete j; }
         if (s_pending.count(k)) return VK_NULL_HANDLE;
     }
-    auto it = s_pipes.find(k); if (it != s_pipes.end()) return it->second;
+    static PipeKey s_lastk; static VkPipeline s_lastp = VK_NULL_HANDLE;   /* consecutive draws often share the whole pipeline state: one 80-byte compare instead of hash + map lookup */
+    if (s_lastp && memcmp(&s_lastk, &k, sizeof k) == 0) return s_lastp;
+    auto it = s_pipes.find(k); if (it != s_pipes.end()) { if (it->second) { s_lastk = k; s_lastp = it->second; } return it->second; }
     uint64_t pt0 = rt_time_us();
 
     VkPipelineShaderStageCreateInfo stg[2]{}; uint32_t ns = 0;
@@ -848,6 +997,7 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
     VkPipelineViewportStateCreateInfo vs{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO }; vs.viewportCount = 1; vs.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO }; rs.polygonMode = pm; rs.cullMode = cull; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.depthBiasEnable = VK_TRUE; rs.lineWidth = 1.0f;
+    { static int dc = getenv("GXM_DEPTH_CLAMP") ? atoi(getenv("GXM_DEPTH_CLAMP")) : 0; if (dc && V.feats.depthClamp) rs.depthClampEnable = VK_TRUE; }   /* experiment: Vita does not clip against the far plane */
     VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO }; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
     ds.depthTestEnable = has_depth ? VK_TRUE : VK_FALSE; ds.depthWriteEnable = dwrite ? VK_TRUE : VK_FALSE; ds.depthCompareOp = cop(dfunc);
@@ -896,7 +1046,7 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
     s_pipes[k] = p; uint64_t dt = rt_time_us() - pt0; g_prof.pipe_us += dt; g_prof.pipes++; V.pipe_count++;
     if (g_pipe_async_mode < 0) {   /* automatic: switch to background compilation when compiles are slow on this device */
         double ms_ = dt / 1000.0; g_pipe_ema_ms = g_pipe_samples++ ? g_pipe_ema_ms * 0.8 + ms_ * 0.2 : ms_;
-        if (g_pipe_samples >= 6 && g_pipe_ema_ms > 25.0) { g_pipe_async = true; GXM_LOGI("pipeline compiles are slow (avg %.0f ms): switching to asynchronous pipeline creation", g_pipe_ema_ms); }
+        if (g_pipe_samples >= 10 && g_pipe_ema_ms > 70.0) { g_pipe_async = true; GXM_LOGI("pipeline compiles are slow (avg %.0f ms): switching to asynchronous pipeline creation", g_pipe_ema_ms); }
     }
     if (s_pipes.size() % 64 == 0) GXM_LOGI("%u pipelines", (unsigned)s_pipes.size());
     return p;
@@ -919,28 +1069,257 @@ static bool ub_slot_for(uint32_t i, int *slot) {
 }
 
 static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_data, uint32_t count);
+/* Work that only reads guest memory (index range scan, uniform buffer sizes + content hashes) is done BEFORE taking the backend lock: it is ~70 % of the CPU time of a draw
+ * and used to serialise DrawThread against Gfx::VisibilityTestThread. */
+/* Per (stage, slot) CPU-side shadow of the last uniform buffer copied into the ring: an unchanged buffer is recognised by a memcmp against the shadow (early-out on the first
+ * difference, no hashing, one read of guest memory) instead of hashing the whole container every draw. Invariant: while S.ub[st][slot] is valid, the shadow holds its bytes. */
+struct UbShadow { uint8_t *p = nullptr; uint32_t cap = 0; };
+static thread_local UbShadow g_sh[2][8];
+struct PreUb { uint32_t gp = 0, bytes = 0; bool hit = false; };
+struct PreDraw { uint32_t mn = 0, mx = 0; PreUb ub[2][8]; };
+static thread_local PreDraw PRE;
+static void predraw(Ctx &c, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    uint64_t tp_start = g_ubstat ? rt_time_us() : 0;
+    for (auto &r : PRE.ub) for (auto &u : r) u.gp = 0;
+    if (!c.vp || !c.fp || !count || !index_data) return;
+    {   /* index range */
+        const uint8_t *ip = H(index_data); uint32_t mn = ~0u, mx = 0;
+        if (idxfmt == GXM_INDEX_U32) { for (uint32_t i = 0; i < count; i++) { uint32_t v; memcpy(&v, ip + i * 4, 4); mn = std::min(mn, v); mx = std::max(mx, v); } }
+        else { uint32_t m0 = ~0u, m1 = 0; for (uint32_t i = 0; i < count; i++) { uint16_t v; memcpy(&v, ip + i * 2, 2); m0 = std::min<uint32_t>(m0, v); m1 = std::max<uint32_t>(m1, v); } mn = m0; mx = m1; }
+        PRE.mn = mn; PRE.mx = mx;
+    }
+    uint64_t tsc = g_ubstat ? rt_time_us() : 0; static std::atomic<uint64_t> scan_us{0}, scan_n{0}, scan_cnt{0};
+    if (g_ubstat) { scan_us += tsc - tp_start; scan_n++; scan_cnt += count; if ((scan_n % 200000) == 0) GXM_LOGI("prestat: idx scan avg %.2fus, avg count %.0f", (double)scan_us / scan_n, (double)scan_cnt / scan_n); }
+    Program *progs[2] = { c.vp->prog, c.fp_enable ? c.fp->prog : nullptr };
+    for (int st = 0; st < 2; st++) {
+        Program *pr = progs[st]; if (!pr) continue;
+        for (uint32_t i = 0; i < GXM_MAX_UB; i++) {
+            int slot; if (!ub_slot_for(i, &slot)) continue;
+            uint32_t gp = c.ub[st][i]; if (!gp) continue;
+            if (pr->ub_json && i != GXM_DEFAULT_UB && !(pr->ub_listed & (1u << i)) && !g_no_ub_extent) continue;   /* bound by the game but never read by this shader (not in its JSON): no copy, no compare */
+            uint32_t words = i == GXM_DEFAULT_UB ? pr->default_words : (pr->ub_words[i] ? pr->ub_words[i] : pr->ub_mem_words[i] ? pr->ub_mem_words[i] : 4096);   /* memory-read buffers (skinning palettes) have no container: shaders use up to 4096 words */
+            if (!words) continue;
+            if (pr->ub_used[i] && pr->ub_used[i] < words && !g_no_ub_extent) words = pr->ub_used[i];   /* only the constant-indexed extent the shader actually reads (SPIR-V analysis) */
+            uint32_t bytes = std::min(words * 4u, 65536u);
+            if (!pr->ub_words[i] && i != GXM_DEFAULT_UB) bytes = readable_bytes(gp, bytes);
+            PreUb &u = PRE.ub[st][slot]; u.gp = gp; u.bytes = bytes; if (g_ubstat) g_prof.ub_bytes += bytes;
+            const UbCache &uc = S.ub[st][slot]; const UbShadow &sh = g_sh[st][slot];
+            u.hit = uc.off != ~0ull && uc.ptr == gp && uc.size >= bytes && sh.cap >= bytes && memcmp(sh.p, H(gp), bytes) == 0;
+        }
+    }
+}
+/* Draw-path profile counters are sampled (every 4th draw, scaled by 4): ~11 clock reads per draw were ~7 % of a phone draw. */
+static thread_local bool t_ps = false; static thread_local uint32_t t_pc = 0;
+static inline uint64_t pnow() { return t_ps ? rt_time_us() : 0; }
+static inline uint64_t pd(uint64_t a, uint64_t b) { return t_ps ? (b - a) * 4 : 0; }
 int vk_draw(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    t_ps = ((++t_pc) & 3) == 0 || g_ubstat;
+    uint64_t tp0 = pnow(); predraw(c, idxfmt, index_data, count); { uint64_t d = pd(tp0, pnow()); g_prof.s_ubvb += d; g_prof.draw_us += d; g_prof.pre_us += d; }
     std::lock_guard<std::recursive_mutex> lk(g_be_mu);
-    uint64_t t0 = rt_time_us(); int r = vk_draw_impl(c, prim, idxfmt, index_data, count); g_prof.draw_us += rt_time_us() - t0; return r;
+    uint64_t t0 = pnow(); int r = vk_draw_impl(c, prim, idxfmt, index_data, count); g_prof.draw_us += pd(t0, pnow());
+    if (S.active && c.vis_enable && c.vis_buffer && S.vis_cur != (int)c.vis_index) {
+        /* the test draw was skipped (pipeline still compiling, missing shader, ring exhaustion, ...): report 'visible' instead of leaving the buffer entry untouched (stale/zero = culled = pop-in) */
+        S.vis.insert(S.vis.begin(), SubmitRec::VisRec{ ~0u, c.vis_index, c.vis_op, false }); S.vis_buf = c.vis_buffer; S.vis_stride = c.vis_stride; g_prof.vis_q++; g_prof.vis_over++;
+    }
+    if (g_ubstat && (g_prof.draws.load() % 100000) == 0) for (int st = 0; st < 2; st++) for (int sl = 0; sl < 8; sl++) if (g_ubs[st][sl].n) GXM_LOGI("ubstat %s slot%d: n=%llu miss=%llu avgB=%llu missavgB=%llu", st ? "F" : "V", sl, (unsigned long long)g_ubs[st][sl].n.load(), (unsigned long long)g_ubs[st][sl].miss.load(), (unsigned long long)(g_ubs[st][sl].bytes / g_ubs[st][sl].n), (unsigned long long)(g_ubs[st][sl].mbytes / std::max<uint64_t>(1, g_ubs[st][sl].miss)));
+    return r;
+}
+/* ---- widescreen: per-draw x mapping on a widened target ----
+ * 3D draws and the full-screen composite (tone map, fades, pause-capture blit) map the guest's 720 columns over the whole widened image; the 2D HUD / menus / movies / comic panels
+ * (a small set of vertex programs, see widescreen_plan.md 1.3) are drawn into the centred 16:9 region with square pixels, so nothing is stretched. */
+struct XMap { float off, sc; bool hud; bool wing = false; float wf = 1.0f; float ysc = 0.0f, yoff = 0.0f; };   /* ysc == 0: stock y scale (S.scale), no y offset; narrow aspects: uniform HUD scale + vertical centring */   /* wing: world marker that leaves the centred 16:9 box (see draw_xmap); wf = box width / target width */
+static const uint64_t VS_TONEMAP = 0xe5aa3cdf922652a1ull, VS_PASS2D = 0xe6320a8bffb45df9ull, VS_SOLID2D = 0x4c70da01ff8c06e5ull, VS_COMIC_MASK = 0xccee2e954eaa0443ull,
+                      VS_UI = 0x3c6cd0628bed6aabull, VS_UI_SKIN = 0xb7be69ad6e4de3c0ull, VS_PRIM = 0x79b3e2da7bfaadb3ull;
+static const bool g_wide_noanchor = getenv("GR_HUD_CENTER") != nullptr;   /* debug/option: keep every HUD piece centred */
+static const bool g_wide_wingtest = getenv("GR_HUD_WINGTEST") != nullptr;   /* debug: route every measurable HUD piece through the wing path (must look identical to the centred box path) */
+static const bool g_wide_nowing = getenv("GR_HUD_NOWING") != nullptr;   /* debug: do not render HUD pieces that leave the 16:9 box (world markers) into the wings */
+static const uint64_t FS_SOLID = 0x3f03aeec18dc9d27ull;
+/* GXM_WIDE_TRACE=<seconds>: log widescreen draw classification after that many seconds (log clock) */
+static bool wide_trace_on() { static const char *e = getenv("GXM_WIDE_TRACE"); return e && rt_time_us() / 1000000.0 >= atof(e); }
+/* HUD scale: the guest 720x408 HUD box is S.scale host pixels per pixel (wider-than-16:9 targets: centred in the wings); narrower than 16:9 the box is scaled uniformly to the target width and centred vertically */
+static float hud_scale() { return vkc_aspect_narrow() ? (float)S.col->w / (float)S.vw : S.scale; }
+static float hud_off() { return floorf(((float)S.col->w - ceilf(S.vw * hud_scale())) * 0.5f); }
+static float hud_yoff() { return vkc_aspect_narrow() ? floorf(((float)S.col->h - ceilf(S.vh * hud_scale())) * 0.5f) : 0.0f; }
+static bool is_display_target() { return S.col->is_display || S.cd.data == 0x70000000u || S.cd.data == 0x70140000u || S.cd.data == 0x70280000u; }
+static const uint64_t VS_COMPOSITE = 0x38573302be6c4956ull;   /* i_f4PositionTexcoord full-screen post-process quad */
+/* Everything drawn on the display target is HUD (16:9, native aspect, not stretched) except the full-screen 3D composite / post-process, flat-colour fades and the blit of a captured frame. */
+static bool is_hud_draw(const Ctx &c, Program *vprog, Program *fprog, bool fp_on) {
+    if (!is_display_target()) return false;
+    if (vprog->hash == VS_TONEMAP) { S.tm_seen = true; return false; }
+    if (vprog->hash == VS_COMPOSITE) return false;
+    if (fp_on && fprog->hash == FS_SOLID) return false;   /* flat colour quads (screen fades, wipes) must cover the whole screen */
+    if (fp_on) {   /* the blit of a (widened) captured frame is a full-screen image; sprites, fonts, movie frames are HUD */
+        for (int i = 0; i < 16; i++) {
+            if (!((fprog->tex_used >> i) & 1) || !c.ftex_set[i]) continue;
+            TexInfo t; tex_parse(c.ftex[i], t); uint32_t a, b;
+            if (t.data && !t.cube) { RImg *r = find_rt(t.data, &a, &b); if (r && r != S.col && r->sx != r->sy) { S.cap_seen = true; g_cap_t = wide_now(); return false; } }
+        }
+    }
+    return true;
+}
+/* Edge anchoring (gameplay HUD only): -1 / 0 / +1 = the draw's quad(s) sit in the left / middle / right part of the 16:9 HUD, estimated from the vertex positions
+ * (pass-through 2D VS: NDC x directly; UI VS: through its MVP matrix). Rigid per-draw translation, so nothing is distorted. */
+static bool quad_extent(const Ctx &c, VertexProgram *vp, Program *vprog, uint32_t idxfmt, uint32_t index_data, uint32_t count, float *xmin_o, float *xmax_o, float *ymin_o = nullptr, float *ymax_o = nullptr) {
+    if (vprog->hash != VS_UI && vprog->hash != VS_PASS2D && vprog->hash != VS_UI_SKIN && vprog->hash != VS_PRIM) return false;
+    if (count == 0 || count > 8192 || !index_data) return false;
+    const bool skin = vprog->hash == VS_UI_SKIN;
+    uint32_t loc = ~0u, loc_si = ~0u, loc_sw = ~0u; for (auto &a : vprog->attrs) { if ((a.name == "i_f3Position" || a.name == "i_position")) loc = a.location; else if (a.name == "i_f4SkinIndices") loc_si = a.location; else if (a.name == "i_f4SkinWeight") loc_sw = a.location; }
+    const VkVertexInputAttributeDescription *at = nullptr, *at_si = nullptr, *at_sw = nullptr; for (auto &a : vp->attrs) { if (a.location == loc) at = &a; if (a.location == loc_si) at_si = &a; if (a.location == loc_sw) at_sw = &a; }
+    if (!at || at->format != VK_FORMAT_R32G32B32_SFLOAT) { if (!at || at->format != VK_FORMAT_R32G32B32A32_SFLOAT) return false; }
+    auto stride_of = [&](const VkVertexInputAttributeDescription *a) { uint32_t st = 0; for (auto &b : vp->binds) if (b.binding == a->binding) st = b.stride; return st; };
+    uint32_t stride = stride_of(at);
+    uint32_t sp = c.streams[at->binding]; if (!stride || !sp) return false;
+    /* skinned HUD (VS_UI_SKIN): clip = (x*R0 + y*R1 + z*R2 + R3) * MVP with Rk = sum_i w_i * row k of bone matrix idx_i (4x4, 64 bytes each, vertex UB slot 1); the bone matrices carry the widget's real position */
+    uint32_t sps = 0, spw = 0, strs = 0, strw = 0; uint32_t bone_ub = 0;
+    if (skin) {
+        if (wide_trace_on()) { static int n = 0; if (n++ < 6) GXM_LOGI("skin ext: si=%p fmt %d sw=%p fmt %d pos fmt %d ub1=0x%x", (void *)at_si, at_si ? (int)at_si->format : -1, (void *)at_sw, at_sw ? (int)at_sw->format : -1, (int)at->format, c.ub[0][1]); }
+        if (!at_si || !at_sw || (at_si->format != VK_FORMAT_R32G32B32A32_SFLOAT && at_si->format != VK_FORMAT_R8G8B8A8_USCALED) || at_sw->format != VK_FORMAT_R32G32B32A32_SFLOAT) return false;
+        strs = stride_of(at_si); strw = stride_of(at_sw); sps = c.streams[at_si->binding]; spw = c.streams[at_sw->binding]; bone_ub = c.ub[0][1];
+        if (!strs || !strw || !sps || !spw || !bone_ub) return false;
+    }
+    float m[16]; bool mvp = vprog->hash != VS_PASS2D;   /* VS_UI / VS_UI_SKIN / VS_PRIM: MVP in the default UB */
+    if (mvp) { uint32_t gp = c.ub[0][GXM_DEFAULT_UB]; if (!gp) return false; memcpy(m, H(gp), sizeof m); }
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f; const uint8_t *ip = H(index_data);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = idxfmt == GXM_INDEX_U32 ? ((const uint32_t *)ip)[i] : ((const uint16_t *)ip)[i];
+        float p[3]; memcpy(p, H(sp) + (uint64_t)v * stride + at->offset, 12);
+        float x = p[0], y = p[1];
+        if (skin) {
+            float si[4], sw[4];
+            if (at_si->format == VK_FORMAT_R8G8B8A8_USCALED) { const uint8_t *q = H(sps) + (uint64_t)v * strs + at_si->offset; for (int k = 0; k < 4; k++) si[k] = (float)q[k]; } else memcpy(si, H(sps) + (uint64_t)v * strs + at_si->offset, 16);
+             memcpy(sw, H(spw) + (uint64_t)v * strw + at_sw->offset, 16);
+            float R[4][4] = {};
+            for (int k = 0; k < 4; k++) {
+                if (!(si[k] == si[k]) || si[k] < 0.0f || si[k] > 255.0f) return false;
+                if (sw[k] == 0.0f) continue;
+                float b[16]; memcpy(b, H(bone_ub) + (uint64_t)(int)si[k] * 64, 64);
+                for (int r = 0; r < 4; r++) for (int j = 0; j < 4; j++) R[r][j] += sw[k] * b[r * 4 + j];
+            }
+            float s4[4]; for (int j = 0; j < 4; j++) s4[j] = p[0] * R[0][j] + p[1] * R[1][j] + p[2] * R[2][j] + R[3][j];
+            float cx = m[0] * s4[0] + m[4] * s4[1] + m[8] * s4[2] + m[12] * s4[3], cy = m[1] * s4[0] + m[5] * s4[1] + m[9] * s4[2] + m[13] * s4[3], cw = m[3] * s4[0] + m[7] * s4[1] + m[11] * s4[2] + m[15] * s4[3];
+            x = fabsf(cw) > 1e-6f ? cx / cw : 0.0f; y = fabsf(cw) > 1e-6f ? cy / cw : 0.0f;
+        } else if (mvp) { float cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15]; x = fabsf(cw) > 1e-6f ? cx / cw : 0.0f; y = fabsf(cw) > 1e-6f ? cy / cw : 0.0f; }
+        if (!(x == x) || !(y == y)) return false;
+        xmin = std::min(xmin, x); xmax = std::max(xmax, x); ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+    }
+    *xmin_o = xmin; *xmax_o = xmax; if (ymin_o) *ymin_o = ymin; if (ymax_o) *ymax_o = ymax; return true;
+}
+static int anchor_class(float xmin, float xmax, float ymin, float ymax, uint64_t vsh) {
+    /* Only the corner clusters of the 16:9 HUD belong to the screen edges: top-left (gravity gauge ring / arc / HP bar and their frames, together as one unit) and top-right (counters), plus pieces hugging the
+     * very edge. Everything else (world markers, lock-on rings, menus, bubbles inside the box) stays in the centred box where the 16:9-projecting guest patch puts it, so it stays on its world target. */
+    float w = xmax - xmin;
+    int k = w > 1.2f ? 0 : ((xmax <= -0.50f && ymin >= -0.55f) || xmax <= -0.78f) ? -1 : ((xmin >= 0.50f && ymin >= 0.50f) || xmin >= 0.78f) ? 1 : 0;
+    if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide anchor: vs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] -> %d", (unsigned long long)vsh, xmin, xmax, ymin, ymax, k); }
+    return k;
+}
+/* ---- stable HUD anchoring ----
+ * A HUD draw whose extent cannot be measured (skinned / animated gauge fill, other vertex programs) used to inherit the class of the draw before it. When other widgets appear
+ * (quest prompt, answer bubbles) the draw order around the gauge changes and the inherited class flipped (the HP bar jumped between the left edge and the centre). Every HUD draw now
+ * has an identity key (vertex program, fragment program, first texture, index count); the class of a key is remembered across frames: measured draws set it (with hysteresis against
+ * jitter at the class borders), unmeasured draws use their remembered class and only fall back to the neighbour rule the first time they are seen. */
+struct AncMem { int8_t cls; bool measured; uint8_t n; };   /* n: consecutive frames in which the neighbour rule disagreed with an unmeasured key's centred class */
+static std::unordered_map<uint64_t, AncMem> g_anc_mem;
+static uint64_t hud_key(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, uint32_t count) {
+    uint64_t k = vprog->hash * 0x9E3779B97F4A7C15ull ^ (fp_on ? fprog->hash : 0x1234567ull) * 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)count << 20);
+    if (fp_on) for (int i = 0; i < 16; i++) if (((fprog->tex_used >> i) & 1) && c.ftex_set[i]) { TexInfo t; tex_parse(c.ftex[i], t); k ^= ((uint64_t)t.data << 7) * 0x165667B19E3779F9ull ^ ((uint64_t)t.width << 40) ^ ((uint64_t)t.height << 52); break; }
+    return k;
+}
+/* VS_UI / VS_UI_SKIN MVP of a draw that is a perspective projection built with the camera's (widened) aspect: HUD-pass 3D objects (gui target rings, world-attached gauges). Their clip x/y rows have the
+ * length ratio 1/aspect whatever the model/view rotation is; 2D HUD (orthographic, or the marker projection that the guest patch fixes to 16/9) does not. Such draws belong to the full-width 3D mapping. */
+static bool camera_projected_ui(const Ctx &c, Program *vprog) {
+    if (vprog->hash != VS_UI && vprog->hash != VS_UI_SKIN) return false;
+    uint32_t gp = c.ub[0][GXM_DEFAULT_UB]; if (!gp) return false;
+    float m[16]; memcpy(m, H(gp), sizeof m);
+    if (fabsf(m[3]) + fabsf(m[7]) + fabsf(m[11]) < 1e-6f) return false;   /* orthographic */
+    float n0 = sqrtf(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]), n1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+    if (!(n0 > 1e-9f) || !(n1 > 1e-9f)) return false;
+    float A = (float)S.col->w / (float)S.col->h, r = n0 / n1;
+    bool cam = fabsf(r * A - 1.0f) < 0.04f, std16 = fabsf(r * (16.0f / 9.0f) - 1.0f) < 0.06f;
+    if (wide_trace_on()) { static int n = 0; if (n++ < 300) GXM_LOGI("wide perspective ui: vs=%016llx row ratio %.4f (camera %.4f, 16:9 %.4f) -> %s", (unsigned long long)vprog->hash, r, 1.0f / A, 9.0f / 16.0f, cam && !std16 ? "full width" : "box"); }
+    return cam && !std16;
+}
+static XMap draw_xmap(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, VertexProgram *vp, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    const FragmentProgram *fpo = c.fp;
+    if (S.sx == S.scale) return { 0.0f, S.scale, false };
+    if (is_hud_draw(c, vprog, fprog, fp_on)) {
+        const bool narrow = vkc_aspect_narrow(), game = S.tm_seen && !S.cap_seen && !g_wide_noanchor && !wide_ui_screen();
+        if (game && camera_projected_ui(c, vprog)) return { 0.0f, S.sx, false };
+        const float hs = hud_scale(), yo = hud_yoff();
+        float off = hud_off(), x0, x1, y0 = 0, y1 = 0; bool measured = false;
+        const uint64_t key = game && !narrow ? hud_key(c, vprog, fprog, fp_on, count) : 0;
+        bool have_ext = quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1);
+        const bool plain = vprog->hash != VS_PRIM;   /* exact extent (skinned UI: bones applied); VS_PRIM is a widget-level estimate */
+        if (have_ext) {
+            { static int n = 0; if (wide_trace_on() && x1 - x0 >= 1.5f && n++ < 6000) { TexInfo t0{}; for (int i = 0; i < 16; i++) if (fp_on && ((fprog->tex_used >> i) & 1) && c.ftex_set[i]) { tex_parse(c.ftex[i], t0); break; } GXM_LOGI("wide big quad: vs=%016llx fs=%016llx x=[%.2f %.2f] blend=%d count=%u tex %ux%u base=0x%x data=0x%08x", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, x0, x1, fpo && fpo->blend.valid, count, t0.width, t0.height, t0.base, t0.data); } }
+            /* count <= 6: a single quad. The main menu's 30-index page-border piece (32x32 texture, x = +-1.063, i.e. 0.063 NDC of white margin beyond the 16:9 box, off-screen on the Vita)
+             * must stay in the centred box; mapped over the whole widened target it drew 2 px white lines at both screen edges (tester feedback 6, item 3). */
+            if (plain && x1 - x0 >= 1.95f && count <= 6 && fp_on && fpo && fpo->blend.valid) return { 0.0f, S.sx, false };   /* blended full-screen quad (dim / vignette overlays) covers the whole screen */
+            /* World-to-screen markers (waypoint / lock-on / target arrows): the guest projects them with the stock 16:9 aspect (patch of FUN_8115751c, tools/gen_marker_patches.py), so their HUD coordinates are
+             * already correct in the centred 16:9 box and run past it (x outside [-1,1]) for targets in the wings. A piece that leaves the box is such a marker: never edge-anchored (that would shift it away from its
+             * target), and drawn unclipped over the whole target instead of being cut at the box edge (vk_draw_impl: full-width viewport, x scaled by wf in the vertex data / MVP). */
+            const int k0 = game && !narrow ? anchor_class(x0, x1, y0, y1, vprog->hash) : 0;
+            if (plain && k0 == 0 && !narrow && game && !g_wide_nowing && x1 - x0 <= 1.2f && (g_wide_wingtest || x0 < -1.03f || x1 > 1.03f)) {
+                if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide marker (wings): vs=%016llx x=[%.3f %.3f]", (unsigned long long)vprog->hash, x0, x1); }
+                return { off, S.scale, true, true, ceilf(S.vw * S.scale) / (float)S.col->w };
+            }
+            if (game && !narrow) {
+                int k = k0;
+                if (!plain && k == 0) { /* a skinned/other piece whose widget-level position is centred: not trusted (bones may carry the real position) -> neighbour rule below */ }
+                else {
+                    if (g_anc_mem.size() > 4096) g_anc_mem.clear();
+                    g_anc_mem[key] = { (int8_t)k, true, 0 };
+                    off += (float)k * off; S.anc_last = k; S.anc_age = 0; measured = true;
+                    /* draws before this one that had no neighbour to learn from (first sight, start of the frame): they belong to the cluster of the first measured draw after them */
+                    if (k != 0) for (int i = 0; i < S.anc_npend; i++) { auto pi = g_anc_mem.find(S.anc_pend[i]); if (pi != g_anc_mem.end() && !pi->second.measured && pi->second.cls == 0) { pi->second.cls = (int8_t)k; if (wide_trace_on()) GXM_LOGI("wide anchor: pending key -> %d (next measured draw)", k); } }
+                    S.anc_npend = 0;
+                }
+            }
+        }
+        if (!measured && game && !narrow) {
+            /* neighbour rule: the class of the previous measured draw if it is only a few HUD draws back (frame, fill and icon of one gauge are consecutive draws), else unknown */
+            const int e = S.anc_age < 6 ? S.anc_last : 99;
+            auto it = g_anc_mem.find(key);
+            if (it != g_anc_mem.end()) {   /* remembered class of this very widget; an edge class learnt from neighbours can replace a remembered centre only after 3 consecutive frames of evidence */
+                AncMem &mm = it->second;
+                if (!mm.measured && e != 99 && e != mm.cls && e != 0 && mm.cls == 0) { if (++mm.n >= 3) { mm.cls = (int8_t)e; mm.n = 0; } } else if (e == mm.cls || e == 99) mm.n = 0;
+                off += (float)mm.cls * off;
+                if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide anchor: vs=%016llx unmeasured -> remembered %d (neighbour %d)", (unsigned long long)vprog->hash, (int)mm.cls, e == 99 ? 0 : e); }
+            } else {
+                int k = e == 99 ? 0 : e;
+                if (g_anc_mem.size() > 4096) g_anc_mem.clear();
+                g_anc_mem[key] = { (int8_t)k, false, 0 };
+                off += (float)k * off;
+                if (e == 99 && S.anc_npend < 8) S.anc_pend[S.anc_npend++] = key;
+                if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide anchor: vs=%016llx unmeasured first sight -> %d (age %d)", (unsigned long long)vprog->hash, k, S.anc_age); }
+            }
+        }
+        if (!measured) S.anc_age++;
+        { static int n = 0; if (wide_trace_on() && n++ < 2000) GXM_LOGI("wide hud draw: vs=%016llx fs=%016llx off=%.0f count=%u tex0fmt blend=%d", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, off, count, fpo && fpo->blend.valid); }
+        XMap m{ off, hs, true }; if (narrow) { m.ysc = hs; m.yoff = yo; }
+        return m;
+    }
+    return { 0.0f, S.sx, false };
 }
 /* scaled-pixel rectangle a draw can touch: viewport rectangle intersected with the region-clip scissor and the target */
-static Scene::Rc draw_rect(const Ctx &c) {
-    float vxo, vxs, vyo, vys; const float sc = S.scale;
+static Scene::Rc draw_rect(const Ctx &c, const XMap &xm) {
+    float vxo, vxs, vyo, vys; const float sc = xm.ysc > 0.0f ? xm.ysc : S.scale, yo = xm.yoff;
     if (c.viewport_set) { vxo = c.vx_off; vxs = c.vx_sc; vyo = c.vy_off; vys = c.vy_sc; } else { vxo = 0.5f * S.vw; vxs = 0.5f * S.vw; vyo = 0.5f * S.vh; vys = -0.5f * S.vh; }
-    float px = (vxo - fabsf(vxs)) * sc, py = (vyo - vys) * sc, pw = 2.0f * fabsf(vxs) * sc, ph = 2.0f * vys * sc;
+    float px = xm.off + (vxo - fabsf(vxs)) * xm.sc, py = yo + (vyo - vys) * sc, pw = 2.0f * fabsf(vxs) * xm.sc, ph = 2.0f * vys * sc;
     Scene::Rc r{ (int32_t)std::min(px, px + pw), (int32_t)std::min(py, py + ph), (int32_t)ceilf(std::max(px, px + pw)), (int32_t)ceilf(std::max(py, py + ph)) };
     int32_t sx0 = 0, sy0 = 0, sx1 = (int32_t)S.col->w, sy1 = (int32_t)S.col->h;
-    if (c.rc_mode == GXM_REGION_OUTSIDE) { sx0 = (int32_t)(c.rc_x0 * sc); sy0 = (int32_t)(c.rc_y0 * sc); sx1 = std::min<int32_t>(sx1, (int32_t)((c.rc_x1 + 1) * sc)); sy1 = std::min<int32_t>(sy1, (int32_t)((c.rc_y1 + 1) * sc)); }
+    if (c.rc_mode == GXM_REGION_OUTSIDE) { sx0 = (int32_t)(xm.off + c.rc_x0 * xm.sc); sy0 = (int32_t)(yo + c.rc_y0 * sc); sx1 = std::min<int32_t>(sx1, (int32_t)(xm.off + (c.rc_x1 + 1) * xm.sc)); sy1 = std::min<int32_t>(sy1, (int32_t)(yo + (c.rc_y1 + 1) * sc)); }
     r.x0 = std::max(r.x0, sx0); r.y0 = std::max(r.y0, sy0); r.x1 = std::min(r.x1, sx1); r.y1 = std::min(r.y1, sy1);
     return r;
 }
 static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    uint64_t ta0 = g_ubstat ? rt_time_us() : 0;
     if (!S.active) { TRACE("draw: not in scene"); return GXM_ERR_NOT_WITHIN_SCENE; }
     if (!c.vp || !c.fp) { TRACE("draw: null program vp=%p fp=%p", (void *)c.vp, (void *)c.fp); return GXM_ERR_NULL_PROGRAM; }
     if (count == 0) { TRACE("draw: count 0"); return GXM_OK; }
     VertexProgram *vp = c.vp; FragmentProgram *fp = c.fp;
     Program *vprog = vp->prog, *fprog = fp->prog;
     const bool fp_on = c.fp_enable;
+    { static const uint64_t skip_vs = getenv("GXM_SKIP_VS") ? strtoull(getenv("GXM_SKIP_VS"), nullptr, 16) : 0; if (skip_vs && vprog->hash == skip_vs) return GXM_OK; }   /* debug: drop every draw of this vertex program */
     if (!vprog->module || (fp_on && !fprog->module)) { TRACE("draw: SKIP missing module vs=%016llx fs=%016llx", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash); if (g_skip_missing) return GXM_OK; }
     if (!vprog->module || (fp_on && !fprog->module)) return GXM_OK;
     if (!index_data) return GXM_ERR_INVALID_POINTER;
@@ -949,35 +1328,60 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
         S.col->fbf_hint = true; g_prof.split_fbf++; split_scene();
     }
 
+    const XMap xm = draw_xmap(c, vprog, fprog, fp_on, vp, idxfmt, index_data, count);
+    if (S.sx != S.scale) {   /* GXM_WIDE_DUMP=<seconds>: list every draw on widened/display targets for ~0.2 s from that log time (finding which draw is which HUD piece) */
+        static const char *wd = getenv("GXM_WIDE_DUMP"); static double wd_t0 = wd ? atof(wd) : 0;
+        double tn = rt_time_us() / 1000000.0;
+        if (wd && tn >= wd_t0 && tn < wd_t0 + 0.2) {
+            float x0 = 0, x1 = 0, y0 = 0, y1 = 0; bool me = quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1); TexInfo t0{}; int ti = -1;
+            for (int i = 0; i < 16; i++) if (fp_on && ((fprog->tex_used >> i) & 1) && c.ftex_set[i]) { tex_parse(c.ftex[i], t0); ti = i; break; }
+            GXM_LOGI("wdump: tgt %ux%u disp=%d vs=%016llx fs=%016llx prim=%u n=%u ext=%s[%.3f %.3f] y[%.3f %.3f] blend=%d tex%d %ux%u data=0x%08x off=%.0f hud=%d wing=%d", S.vw, S.vh, (int)is_display_target(), (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, prim, count, me ? "y" : "n", x0, x1, y0, y1, (int)(c.fp && c.fp->blend.valid), ti, t0.width, t0.height, t0.data, xm.off, (int)xm.hud, (int)xm.wing);
+        }
+    }
+    bool wing = false;   /* wing marker with the stock full-screen guest viewport (the only case the pre-scaled full-width viewport reproduces exactly) */
+    if (xm.wing) {
+        float vxo_ = 0.5f * S.vw, vxs_ = 0.5f * S.vw; if (c.viewport_set) { vxo_ = c.vx_off; vxs_ = c.vx_sc; }
+        wing = fabsf(vxs_ - 0.5f * S.vw) < 0.5f && fabsf(vxo_ - 0.5f * S.vw) < 0.5f && fabsf(xm.off + vxo_ * xm.sc - 0.5f * (float)S.col->w) < 1.5f;
+    }
+    uint32_t wing_bind = ~0u, wing_off = 0;   /* VS_PASS2D: stream / byte offset of i_f3Position (x is NDC in the vertex data) */
+    if (wing && vprog->hash == VS_PASS2D) {
+        uint32_t loc = ~0u; for (auto &a : vprog->attrs) if (a.name == "i_f3Position") loc = a.location;
+        for (auto &a : vp->attrs) if (a.location == loc) { wing_bind = a.binding; wing_off = a.offset; }
+        if (wing_bind == ~0u) wing = false;
+    }
     {   /* a draw sampling a region of the surface it renders into: flush the pass only if that region was already written in this pass
          * (the Vita read tile memory); otherwise the region can be copied out from the previous state at the start of this slot */
         bool hazard = false, selfsample = false;
-        for (int i = 0; i < 16 && !hazard; i++) {
+        static const bool track0 = getenv("GXM_HAZARD_TRACKING") != nullptr;
+        const uint64_t sgen = (g_rt_gen << 20) ^ (V.frame >> 5);   /* same validity as the find_rt cache */
+        auto &sm = c.smemo; const bool smemo_ok = !track0 && sm.vp == vprog && sm.fp == fprog && sm.col == S.col && sm.fp_on == fp_on && sm.gen == sgen && sm.tgen == c.tex_gen;
+        if (smemo_ok) selfsample = sm.self;
+        for (int i = 0; i < 16 && !hazard && !smemo_ok; i++) {
             for (int st = 0; st < 2 && !hazard; st++) {
                 Program *pr = st == 0 ? vprog : (fp_on ? fprog : nullptr); if (!pr || !((pr->tex_used >> i) & 1)) continue;
                 const uint32_t *cw = st == 0 ? c.vtex[i] : c.ftex[i]; if (!(st == 0 ? c.vtex_set[i] : c.ftex_set[i])) continue;
                 TexInfo t; tex_parse(cw, t); uint32_t a, b2; if (!t.data || t.cube || find_rt(t.data, &a, &b2) != S.col) continue; selfsample = true;
-                int32_t rx0 = (int32_t)(a * S.scale), ry0 = (int32_t)(b2 * S.scale), rx1 = (int32_t)ceilf((a + t.width) * S.scale), ry1 = (int32_t)ceilf((b2 + t.height) * S.scale);
+                int32_t rx0 = (int32_t)(a * S.sx), ry0 = (int32_t)(b2 * S.scale), rx1 = (int32_t)ceilf((a + t.width) * S.sx), ry1 = (int32_t)ceilf((b2 + t.height) * S.scale);
                 for (auto &w : S.written) if (w.x0 < rx1 && rx0 < w.x1 && w.y0 < ry1 && ry0 < w.y1) { hazard = true; break; }
             }
         }
+        if (!smemo_ok && !track0) { sm.vp = vprog; sm.fp = fprog; sm.col = S.col; sm.fp_on = fp_on; sm.gen = sgen; sm.tgen = c.tex_gen; sm.self = selfsample; }
         /* region-overlap tracking (skip the split when the sampled region was not written in this pass) is experimental: it coincided with hangs, so it is opt-in */
         static const bool track = getenv("GXM_HAZARD_TRACKING") != nullptr;
-        if ((track && hazard) || (!track && S.pass_draws > 0 && selfsample)) { Scene::Rc dr = draw_rect(c); g_prof.split_self++; split_scene(&dr); }
+        if ((track && hazard) || (!track && S.pass_draws > 0 && selfsample)) { Scene::Rc dr = draw_rect(c, xm); g_prof.split_self++; split_scene(&dr); }
         else if (!S.area_full) {   /* pass limited to a sub-rectangle: a draw outside it needs a full-target pass */
-            Scene::Rc dr = draw_rect(c);
+            Scene::Rc dr = draw_rect(c, xm);
             if (dr.x0 < S.area.x0 || dr.y0 < S.area.y0 || dr.x1 > S.area.x1 || dr.y1 > S.area.y1) { g_prof.split_area++; split_scene(); }
         }
     }
+    if (g_ubstat) { static std::atomic<uint64_t> au{0}, an{0}; au += rt_time_us() - ta0; if ((++an % 200000) == 0) GXM_LOGI("prestat: xmap+hazard avg %.2fus", (double)au / an); }
     for (int attempt = 0; attempt < 2; attempt++) {
         Slot &sl = V.slots[g_cur_slot];
         const bool idx32 = (idxfmt == GXM_INDEX_U32);
-        uint64_t sg0 = rt_time_us();
+        uint64_t sg0 = pnow();
         const uint32_t isz = idx32 ? 4 : 2;
         const uint8_t *ip = H(index_data);
-        uint32_t mn = ~0u, mx = 0;
-        if (idx32) { for (uint32_t i = 0; i < count; i++) { uint32_t v; memcpy(&v, ip + i * 4, 4); mn = std::min(mn, v); mx = std::max(mx, v); } }
-        else { for (uint32_t i = 0; i < count; i++) { uint16_t v; memcpy(&v, ip + i * 2, 2); mn = std::min<uint32_t>(mn, v); mx = std::max<uint32_t>(mx, v); } }
+        const uint32_t mn = PRE.mn, mx = PRE.mx;
         if (mx - mn > (1u << 24)) return GXM_OK;
 
         /* --- ring data: indices, streams, uniforms --- */
@@ -986,7 +1390,7 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
         bool ok = p != nullptr;
         if (ok) memcpy(p, ip, (size_t)count * isz);
         VkBuffer vbufs[GXM_MAX_STREAMS]; VkDeviceSize voffs[GXM_MAX_STREAMS]; uint32_t first_binding = 0, nb = 0; (void)first_binding;
-        std::vector<VkBuffer> vbl; std::vector<VkDeviceSize> vol; std::vector<uint32_t> vbind;
+        VkBuffer vbl[GXM_MAX_STREAMS]; VkDeviceSize vol[GXM_MAX_STREAMS]; uint32_t vbind[GXM_MAX_STREAMS]; uint32_t nvb = 0;
         for (auto &b : vp->binds) {
             if (!ok) break;
             uint32_t s = b.binding, stride = b.stride;
@@ -996,39 +1400,44 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             p = vkc_ring_alloc(bytes + 16, 16, &off_vb[s]);
             if (!p) { ok = false; break; }
             memcpy(p, H(c.streams[s]) + lo, (size_t)bytes);
-            vbl.push_back(V.ring); vol.push_back(off_vb[s]); vbind.push_back(s);
+            if (wing && s == wing_bind && b.inputRate == VK_VERTEX_INPUT_RATE_VERTEX)   /* box NDC -> full-width viewport NDC */
+                for (uint32_t v = mn; v <= mx; v++) { float *fx = (float *)(p + (uint64_t)(v - mn) * stride + wing_off); *fx *= xm.wf; }
+            if (nvb < GXM_MAX_STREAMS) { vbl[nvb] = V.ring; vol[nvb] = off_vb[s]; vbind[nvb] = s; nvb++; }
         }
         (void)vbufs; (void)voffs; (void)nb;
-        uint64_t sg1 = rt_time_us(); g_prof.s_idx += sg1 - sg0;
+        uint64_t sg1 = pnow(); g_prof.s_idx += pd(sg0, sg1);
         PC pc; memset(&pc, 0xFF, sizeof pc);
         for (int st = 0; st < 2 && ok; st++) {
             Program *pr = st == 0 ? vprog : fprog; if (st == 1 && !fp_on) continue;
             for (uint32_t i = 0; i < GXM_MAX_UB; i++) {
                 int slot; if (!ub_slot_for(i, &slot)) continue;
-                uint32_t gp = c.ub[st][i]; if (!gp) continue;
-                uint32_t words = i == GXM_DEFAULT_UB ? pr->default_words : (pr->ub_words[i] ? pr->ub_words[i] : pr->ub_mem_words[i] ? pr->ub_mem_words[i] : 4096);   /* memory-read buffers (skinning palettes) have no container: shaders use up to 4096 words */
-                if (!words) continue;
-                uint32_t bytes = std::min(words * 4u, 65536u);
-                if (!pr->ub_words[i] && i != GXM_DEFAULT_UB) bytes = readable_bytes(gp, bytes);
+                const PreUb &pu = PRE.ub[st][slot]; if (!pu.gp || c.ub[st][i] != pu.gp) continue;
+                const uint32_t gp = pu.gp, bytes = pu.bytes; (void)pr;
                 UbCache &uc = S.ub[st][slot];
-                uint64_t h = hash_words(H(gp), bytes);
-                if (uc.off != ~0ull && uc.ptr == gp && uc.size == bytes && uc.hash == h) { pc.base[st * 8 + slot] = (uint32_t)(uc.off / 16); continue; }
+                if (g_ubstat) { g_ubs[st][slot].n++; g_ubs[st][slot].bytes += bytes; if (!pu.hit) { g_ubs[st][slot].miss++; g_ubs[st][slot].mbytes += bytes; } }
+                const bool wing_mvp = wing && st == 0 && i == GXM_DEFAULT_UB && (vprog->hash == VS_UI || vprog->hash == VS_UI_SKIN) && bytes >= 64;   /* VS_UI: the MVP (first 16 floats of the default UB) maps to box NDC */
+                if (!wing_mvp && pu.hit && uc.off != ~0ull && uc.ptr == gp && uc.size >= bytes) { pc.base[st * 8 + slot] = (uint32_t)(uc.off / 16); continue; }
                 uint64_t off; uint8_t *q = vkc_ring_alloc(bytes + 16, 16, &off);
                 if (!q) { ok = false; break; }
-                memcpy(q, H(gp), bytes); memset(q + bytes, 0, 16);
-                if (g_ub_late) S.ub_recs.push_back({ gp, bytes, off });
-                uc.ptr = gp; uc.size = bytes; uc.hash = h; uc.off = off; pc.base[st * 8 + slot] = (uint32_t)(off / 16);
+                { UbShadow &sh = g_sh[st][slot]; if (sh.cap < bytes) { free(sh.p); sh.cap = (bytes + 4095) & ~4095u; sh.p = (uint8_t *)malloc(sh.cap); }
+                  memcpy(sh.p, H(gp), bytes); memcpy(q, sh.p, bytes); memset(q + bytes, 0, 16);
+                  if (wing_mvp) { float mm[16]; memcpy(mm, sh.p, sizeof mm); mm[0] *= xm.wf; mm[4] *= xm.wf; mm[8] *= xm.wf; mm[12] *= xm.wf; memcpy(q, mm, sizeof mm); } }   /* row 0 (clip x) pre-scaled for the full-width viewport */   /* snapshot to the shadow first, ring from the shadow: both always agree and the ring (write-combined) is never read */
+                if (wing_mvp) {   /* this copy must never be reused by a later draw sharing the guest buffer */
+                    uc.ptr = 0; uc.size = 0; uc.hash = 0; uc.off = ~0ull; pc.base[st * 8 + slot] = (uint32_t)(off / 16); continue;
+                }
+                if (g_ub_late) S.ub_recs.push_back({ gp, bytes, off, i == GXM_DEFAULT_UB });
+                uc.ptr = gp; uc.size = bytes; uc.hash = 0; uc.off = off; pc.base[st * 8 + slot] = (uint32_t)(off / 16);
             }
         }
-        uint64_t sg2 = rt_time_us(); g_prof.s_ubvb += sg2 - sg1;
-        uint64_t dt0 = rt_time_us();
+        uint64_t sg2 = pnow(); g_prof.s_ubvb += pd(sg1, sg2);
+        uint64_t dt0 = pnow();
         VkDescriptorSet tset = ok ? get_texture_set(c, vprog, fp_on ? fprog : nullptr, fetch) : VK_NULL_HANDLE;
-        g_prof.desc_us += rt_time_us() - dt0;
+        g_prof.desc_us += pd(dt0, pnow());
         if (!ok || !tset) {
             if (attempt == 0) { g_prof.split_ring++; split_scene(); continue; }
             GXM_LOGW("draw skipped: ring/descriptor exhaustion"); return GXM_OK;
         }
-        uint64_t sg3 = rt_time_us();
+        uint64_t sg3 = pnow();
         VkPipeline pipe = get_pipeline(c, prim, fp_on, fetch);
         if (!pipe) return GXM_OK;
         VkCommandBuffer cb = sl.cb;
@@ -1040,13 +1449,17 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
         float vxo, vxs, vyo, vys, vzo, vzs;
         if (c.viewport_set) { vxo = c.vx_off; vxs = c.vx_sc; vyo = c.vy_off; vys = c.vy_sc; vzo = c.vz_off; vzs = c.vz_sc; }
         else { vxo = 0.5f * S.vw; vxs = 0.5f * S.vw; vyo = 0.5f * S.vh; vys = -0.5f * S.vh; vzo = 0.5f; vzs = 0.5f; }
-        VkViewport vpt; const float sc = S.scale;
-        vpt.x = (vxo - fabsf(vxs)) * sc; vpt.y = (vyo - vys) * sc; vpt.width = 2.0f * fabsf(vxs) * sc; vpt.height = 2.0f * vys * sc; vpt.minDepth = 0.0f; vpt.maxDepth = 1.0f;
+        VkViewport vpt; const float sc = S.scale, ysc = xm.ysc > 0.0f ? xm.ysc : S.scale, yo = xm.yoff;
+        vpt.x = xm.off + (vxo - fabsf(vxs)) * xm.sc; vpt.y = yo + (vyo - vys) * ysc; vpt.width = 2.0f * fabsf(vxs) * xm.sc; vpt.height = 2.0f * vys * ysc; vpt.minDepth = 0.0f; vpt.maxDepth = 1.0f;
+        if (wing) { vpt.x = 0.0f; vpt.width = (float)S.col->w; }   /* x ndc is pre-scaled by xm.wf (vertex data / MVP), so box x ndc +-1 still lands on the box edges but the guard against clipping is the whole target */
         if (!S.vp_valid || memcmp(&S.vp, &vpt, sizeof vpt) != 0) { vkCmdSetViewport(cb, 0, 1, &vpt); S.vp = vpt; S.vp_valid = true; }
         VkRect2D scr; scr.offset = { 0, 0 }; scr.extent = { S.col->w, S.col->h };
+        if (xm.hud && !wing && xm.off == hud_off()) { scr.offset = { (int32_t)xm.off, 0 }; scr.extent = { (uint32_t)std::max(0.0f, std::min(ceilf(S.vw * xm.sc), (float)S.col->w - xm.off)), S.col->h };
+            if (xm.yoff > 0.0f) { scr.offset.y = (int32_t)xm.yoff; scr.extent.height = (uint32_t)std::max(0.0f, std::min(ceilf(S.vh * ysc), (float)S.col->h - xm.yoff)); } }   /* centred HUD never draws into the wings (edge-anchored pieces may) */
         if (c.rc_mode == GXM_REGION_OUTSIDE) {
-            int32_t x0 = (int32_t)(c.rc_x0 * sc), y0 = (int32_t)(c.rc_y0 * sc), x1 = (int32_t)((c.rc_x1 + 1) * sc), y1 = (int32_t)((c.rc_y1 + 1) * sc);
-            x1 = std::min<int32_t>(x1, (int32_t)S.col->w); y1 = std::min<int32_t>(y1, (int32_t)S.col->h);
+            int32_t x0 = (int32_t)(xm.off + c.rc_x0 * xm.sc), y0 = (int32_t)(yo + c.rc_y0 * ysc), x1 = (int32_t)(xm.off + (c.rc_x1 + 1) * xm.sc), y1 = (int32_t)(yo + (c.rc_y1 + 1) * ysc);
+            x0 = std::max<int32_t>(x0, scr.offset.x); x1 = std::min<int32_t>(x1, scr.offset.x + (int32_t)scr.extent.width);
+            x1 = std::min<int32_t>(x1, (int32_t)S.col->w); y0 = std::max<int32_t>(y0, scr.offset.y); y1 = std::min<int32_t>(y1, std::min<int32_t>((int32_t)S.col->h, scr.offset.y + (int32_t)scr.extent.height));
             scr.offset = { x0, y0 }; scr.extent = { (uint32_t)std::max(0, x1 - x0), (uint32_t)std::max(0, y1 - y0) };
         } else if (c.rc_mode == GXM_REGION_ALL) scr.extent = { 0, 0 };
         if (!S.sc_valid || memcmp(&S.sc, &scr, sizeof scr) != 0) { vkCmdSetScissor(cb, 0, 1, &scr); S.sc = scr; S.sc_valid = true; }
@@ -1063,8 +1476,11 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             if (S.st_wm != c.stencil.wmask) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FRONT_AND_BACK, c.stencil.wmask); S.st_wm = c.stencil.wmask; }
         }
         pc.fb[0] = sc; pc.fb[1] = 1.0f / sc; pc.fb[2] = (float)S.col->w; pc.fb[3] = (float)S.col->h;
-        pc.zv[0] = vzo; pc.zv[1] = vzs; pc.zv[2] = pc.zv[3] = 0.0f;
-        vkCmdPushConstants(cb, V.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        /* fragpos.x = (gl_FragCoord.x - zv.z) * fb.y * (1 + zv.w): undo the HUD offset / the anisotropic x scale so shaders keep seeing Vita pixel coordinates (zero = stock behaviour) */
+        pc.zv[0] = vzo; pc.zv[1] = vzs; pc.zv[2] = xm.off; pc.zv[3] = sc / xm.sc - 1.0f;
+        pc.yv[0] = yo; pc.yv[1] = sc / ysc - 1.0f; pc.yv[2] = pc.yv[3] = 0.0f;   /* fragpos.y = (y - yo) / ysc */
+        { static thread_local PC s_lpc; static thread_local uint64_t s_lpc_pass = 0;   /* unchanged push constants within the same pass (same command buffer): skip the call */
+          if (s_lpc_pass != S.pass_id || memcmp(&s_lpc, &pc, sizeof pc) != 0) { vkCmdPushConstants(cb, V.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc); s_lpc = pc; s_lpc_pass = S.pass_id; } }
         /* visibility test */
         int want = (c.vis_enable && c.vis_buffer) ? (int)c.vis_index : -1;
         if (want != S.vis_cur) {
@@ -1075,12 +1491,14 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
                 uint32_t q = ~0u;
                 if (sl.qused < QUERY_MAX) { q = sl.qused++; vkCmdBeginQuery(cb, sl.qpool, q, 0); } else { static int w = 0; if (w++ < 3) GXM_LOGW("visibility query pool exhausted (%u): remaining tests report visible", QUERY_MAX); }
                 g_prof.vis_q++; if (q == ~0u) g_prof.vis_over++;
-                S.vis.push_back({ q, (uint32_t)want, c.vis_op }); S.vis_buf = c.vis_buffer; S.vis_stride = c.vis_stride; S.vis_cur = want;
+                if (g_vislog) rt_log(RT_LOG_INFO, "VISQ scene %llu slot %d q %u idx %u op %x buf %08x tgt %08x %ux%u (img %ux%u) vp [%.0f %.0f %.0f %.0f] zv[%.2f %.2f] cull %u zfunc %u zw %d tex0 %d vs=%016llx",
+                    (unsigned long long)S.scene_id, g_cur_slot, q, (unsigned)want, c.vis_op, c.vis_buffer, S.cd.data, S.vw, S.vh, S.col->w, S.col->h, vpt.x, vpt.y, vpt.width, vpt.height, vzo, vzs, c.cull, (c.depth_func >> 22) & 7, (c.depth_write & GXM_DEPTH_WRITE_DISABLED) == 0, c.ftex_set[0], (unsigned long long)vprog->hash);
+                S.vis.push_back({ q, (uint32_t)want, c.vis_op, want == S.vis_resume }); S.vis_resume = -1; S.vis_buf = c.vis_buffer; S.vis_stride = c.vis_stride; S.vis_cur = want;
             }
         }
-        if (!vbl.empty()) {
+        if (nvb) {
             /* bind each binding individually (bindings may be sparse) */
-            for (size_t i = 0; i < vbl.size(); i++) { VkDeviceSize o = vol[i]; vkCmdBindVertexBuffers(cb, vbind[i], 1, &vbl[i], &o); }
+            for (uint32_t i = 0; i < nvb; i++) { VkDeviceSize o = vol[i]; vkCmdBindVertexBuffers(cb, vbind[i], 1, &vbl[i], &o); }
         }
         if (fetch && V.fbf_mode == 2) {   /* make previous color writes visible to the input-attachment read of this draw */
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
@@ -1103,7 +1521,7 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             for (auto &bd : vp->binds) TRACE("   bind %u stride=%u rate=%d ptr=0x%08x", bd.binding, bd.stride, (int)bd.inputRate, c.streams[bd.binding]);
             for (auto &at : vprog->attrs) TRACE("   prog attr %s res=%u loc=%u comps=%u ptype=%u", at.name.c_str(), at.resource_index, at.location, at.comps, at.ptype);
         }
-        { uint64_t sg4 = rt_time_us(); g_prof.s_pipe += sg4 - sg3; g_prof.s_rec += sg4 - sg3; }
+        { uint64_t sg4 = pnow(); g_prof.s_pipe += pd(sg3, sg4); g_prof.s_rec += pd(sg3, sg4); }
         vkCmdDrawIndexed(cb, count, 1, 0, -(int32_t)mn, 0);
         S.draws++; S.pass_draws++; g_prof.draws++;
         return GXM_OK;

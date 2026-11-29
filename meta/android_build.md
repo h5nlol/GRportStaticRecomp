@@ -14,47 +14,58 @@ is kept as `gravityport.prev.log`. Share Log (FileProvider + ACTION_SEND), pause
 
 ## 1. Tester guide (the friend with the Samsung S25+)
 
-You need: the APK, the "support files" (decrypted eboot ELF, shaders, symbols), and the game's own data
-(`PCSA00011` folder = Vita `ux0:app/PCSA00011`, ~1.5 GB, contains `Gravite.psarc`). A PC with `adb` (platform-tools,
-USB debugging enabled on the phone) is by far the easiest way, because Android 13+ blocks file managers from
-`Android/data`.
+NEW (wave 5): **only the APK, no PC, no adb.** You need the APK, the game's own `.pkg` (Vita PSN package of Gravity Rush, PCSA00011
+version 01.01, ~1.5 GB) and its license (a zRIF text string, or the `work.bin` / `.rif` file). Steps:
+1. Install `app-debug-arm64.apk` (installing over an older build keeps data and saves) and open **Gravity Rush**.
+2. Tap **1. Import game (.pkg)** and pick the package with the system file picker (Downloads, SD card, ... no storage permission needed).
+3. License: paste the zRIF text into the box (or tap **Paste**), **or** tap **Pick work.bin / .rif file** (a text file holding the zRIF works too).
+4. Tap **Start import**. A progress bar shows "Copying game files" then "Decrypting game data" (a few minutes; keep the screen on, free space
+   needed ~4 GB during the import, ~1.6 GB remain). The `.pkg` can be deleted afterwards.
+5. The launcher now shows **Play** (plus Re-import and Delete game data; saves are kept by Delete).
+Errors are shown in a dialog: "This build supports PCSA00011 version 01.01 only" (other version/region), wrong/mismatching license,
+incomplete .pkg, not enough space. A failed or cancelled import cleans up after itself.
 
-### 1.1 Files and where they go
-Everything lives in the app's external files dir (created when the app is installed):
-`/sdcard/Android/data/com.gravityport.app/files/` (call it `FILES`):
+The old manual method (adb + `install_and_push.bat`) still works, but is no longer needed: shaders and `functions.json` ship inside the
+APK (`assets/shaders`, `assets/meta/functions.json`, extracted to `<files>/shaders` and `<files>/meta/functions.json` on first start after an
+update), and the importer produces `eboot.bin.elf` + `ux0/app/PCSA00011`.
 
-| What | Where on the phone |
-|---|---|
-| game data folder `PCSA00011` (with `Gravite.psarc`, `sce_sys`, ...) | `FILES/ux0/app/PCSA00011/` |
-| decrypted eboot ELF `eboot.bin.elf` | `FILES/eboot.bin.elf` |
-| translated shaders (folder with ~1850 `*.spv`/`*.json`) | `FILES/shaders/` |
-| symbol names for crash reports (optional) `functions.json` | `FILES/meta/functions.json` |
-| optional knobs file (see 1.4) | `FILES/gr_env.txt` |
+### 1.1 Files and where they go (written by the importer; for reference)
+Everything lives in the app's external files dir `/sdcard/Android/data/com.gravityport.app/files/` (call it `FILES`):
 
-The app creates and uses: `FILES/save/` (savedata), `FILES/ux0/...` (other ux0 content), `FILES/pipeline_cache.bin`,
-and the logs (1.3). Layout is identical to what the desktop build uses (`ux0/app/PCSA00011`).
+| What | Where | Produced by |
+|---|---|---|
+| game data folder `PCSA00011` (Gravite.psarc, sce_sys, ... 214 files, byte-identical to a Vita3K install) | `FILES/ux0/app/PCSA00011/` | importer |
+| decrypted eboot ELF `eboot.bin.elf` (SHA-256 e73b0aaa...a325 is verified) | `FILES/eboot.bin.elf` | importer |
+| marker `import_complete.txt` (written last; launcher shows Play only when marker + elf + Gravite.psarc exist) | `FILES/` | importer |
+| translated shaders (~1235 `*.spv`/`*.json`) | `FILES/shaders/` | APK assets |
+| symbol names for crash reports `functions.json` (optional) | `FILES/meta/functions.json` | APK assets |
+| optional knobs file (see 1.4) | `FILES/gr_env.txt` | user |
 
-### 1.2 Install + copy + launch (PC with adb)
-Ready-made: `port/android/friend_package/` (git-ignored, ~150 MB, built by `gradlew assembleDebug -Pabis=arm64-v8a`) contains `app-debug-arm64.apk` (124 MB debug build, unstripped), `support/` (eboot, shaders, functions.json) and
-`install_and_push.bat` (usage: put the `PCSA00011` folder next to the .bat, double-click). Manually:
-```
-adb install -r app-debug-arm64.apk
-adb shell mkdir -p /sdcard/Android/data/com.gravityport.app/files/ux0/app
-adb push PCSA00011 /sdcard/Android/data/com.gravityport.app/files/ux0/app/
-adb push support/eboot.bin.elf /sdcard/Android/data/com.gravityport.app/files/eboot.bin.elf
-adb shell mkdir -p /sdcard/Android/data/com.gravityport.app/files/shaders /sdcard/Android/data/com.gravityport.app/files/meta
-adb push support/shaders/. /sdcard/Android/data/com.gravityport.app/files/shaders/
-adb push support/functions.json /sdcard/Android/data/com.gravityport.app/files/meta/functions.json
-adb shell am start -n com.gravityport.app/.MainActivity
-```
-(If `adb shell mkdir` is refused on your phone: install, open the app once so Android creates the folder, force-stop, retry.)
-Launch the app "Gravity Rush Port". If the data is missing it shows a message ("game data missing") and logs which file
-it expected; copy the files and relaunch. First start takes ~10 s to initialise, the health warning appears after
-~20 s, the opening 3D scene at ~30-40 s. The game is landscape and letterboxes the 16:9 picture.
+What the runtime reads at run time: the eboot ELF (`rt_boot`), `ux0/app/PCSA00011/**` (Gravite.psarc, sce_sys, sce_module, sysdata via fios),
+`shaders/`, `meta/functions.json` (only for naming guest functions in crash dumps; absent = fine), `gr_settings.txt`/`gr_env.txt`, plus its own
+writable `save/`, `ux0/`, `pipeline_cache.bin`. Nothing else.
 
-Controls: touch screen = Vita front touch (swipes, "Tap the Apple" etc. — in the "Tap the Apple" scene tap the apple),
-a Bluetooth/USB gamepad = Vita buttons (A=cross, B=circle, X=square, Y=triangle, shoulders/triggers, sticks, d-pad,
-Start/Select), gyro/accelerometer = Vita motion sensors (rotation handled).
+### 1.2 Import internals (android/app/src/main/cpp/import, own implementation from the format descriptions)
+`gr_import.c` (+ `gr_crypto.c`: AES-128/256, SHA-1/256, HMAC, inflate with preset dictionary; `jni_import.c`; built as `libgrimport.so`, loaded only
+by the launcher process; `GameImporter.java` + `LauncherActivity` UI). Streaming, never loads the .pkg (SAF file descriptor + `pread`):
+- zRIF = base64 + zlib(preset dictionary) -> 512-byte rif; klicensee = rif[0x50..0x60]; rif content id must equal the pkg content id.
+- PKG: AES-128-CTR (key = AES-ECB(pkg key for key type 2/3/4, iv)), item table, files written into `<files>/import_tmp/PCSA00011`.
+- Pass 1 extracts only `sce_pfs/files.db`, `unicv.db`, `eboot.bin`, `param.sfo`, PFS-decrypts the eboot, SELF -> ELF (NPDRM metadata decryption,
+  AES-CTR segments, zlib), SHA-256 compared with the baked hash of the eboot the gen code was recompiled from: a different version aborts
+  early with "This build supports PCSA00011 version 01.01 only".
+- Pass 2 extracts the rest; every encrypted image file is matched to its `unicv.db` signature table (HMAC of the first sector) and decrypted in place
+  (per-0x8000-sector AES-CBC with key = AES-dec(contract key, klicensee), tweak/IV from the table's dbseed); files not in `files.db`
+  (sce_pfs, sce_sys/package) are dropped; then the staging dir is renamed to `ux0/app/PCSA00011`, the ELF moved to `eboot.bin.elf`, marker written.
+- Key material (PKG keys, PFS constants, SELF metadata/NPDRM keys, zRIF dictionary) is ONLY in `import/keys_private.h` (git-ignored; generate with
+  `python android/tools/gen_keys_private.py`, template `keys_example.h`). CMake and the header fail with a clear message when it is missing.
+- Desktop test harness: `android/tools/import_test_build.sh out.exe` then `out.exe game.pkg license(work.bin|zrif.txt) dest_dir`.
+  Verified 2026-11-28 with `reverse/GravityRush.pkg` + `work.bin` and with the zRIF: 214 files byte-identical to `vita/ux0/app/PCSA00011`
+  (including eboot.bin), `eboot.bin.elf` SHA-256 identical to `reverse/PCSA00011/eboot.bin.elf`; ~12 s on the PC.
+
+### 1.2b Launching and controls
+First start takes ~10 s to initialise, the health warning appears after ~20 s, the opening 3D scene at ~30-40 s. The game is landscape and
+letterboxes the 16:9 picture (widescreen option in the launcher). Controls: touch screen = Vita front touch, a Bluetooth/USB gamepad = Vita buttons
+(A=cross, B=circle, X=square, Y=triangle, shoulders/triggers, sticks, d-pad, Start/Select), gyro/accelerometer = Vita motion sensors.
 
 ### 1.3 Sending logs back
 - In the app: tap **Share Log** (top right) -> pick Messenger/Drive/e-mail. It sends `gravityport.log` (everything the
@@ -186,3 +197,150 @@ Build / package (arm64, no emulation): `android/build_native.sh arm64-rel gen` a
 (CMake+Ninja Release, `GR_GEN_OPT=-O2;-g0`, gen jobs capped at 3 each; ~25 min each from scratch), then `android/package_apk.sh` stages
 both libs and runs Gradle `assembleRelease` -> `android/friend_package/app-debug-arm64.apk`. Icons: `python android/tools/make_icons.py`.
 The Gradle-CMake route (`gradlew assembleDebug`) now also forces a Release native build (`-DGR_ANDROID_DEBUG=ON` to opt out) but only builds one gen variant.
+
+## 6. Wave 3 (Nov 28): clocks / ADPF, GPU counters, tester defaults
+
+Why: the S25+ log showed only ~156% of one core used and cpu0-5 sitting at 1152 MHz (max 3532), cpu6-7 at 1017-3283 MHz, fps 16-60: the
+governor saw short, bursty, blocked threads and never ramped. Changes (android/ only, no gen/runtime edits):
+- **ADPF** (`gr_perfhint.cpp`): an `APerformanceHint` session (libandroid, resolved with dlsym, Android 13+; older phones skip it) over the hot
+  threads GraviteMain, DrawThread, HavokWorkerThread (both), SceGxmDisplayQueue, Gfx::Render*/VisibilityTest, GRAVITEANIM. Target work duration = frame
+  time (33.3 ms at 30 fps, 16.7 ms at 60 fps, from `GR_FRAMERATE`); every `vkQueuePresentKHR` (the wrapper already in platform_android.cpp, so no
+  gxm/platform.h hook was needed) reports the present-to-present interval as the actual duration (capped at 100 ms). Threads are re-scanned every
+  2 s (guest threads start late) and the session is recreated when the set changes. `GR_HINT=0` disables it.
+- **Game Mode**: manifest `appCategory="game"`, `isGame`, `res/xml/game_mode_config.xml` (performance mode supported, battery mode not), and
+  `GameManager.setGameState(GAMEPLAY_UNINTERRUPTIBLE)` while the game is in front (API 33+). Screen is kept on (FLAG_KEEP_SCREEN_ON, already present).
+- **Sustained performance mode** (optional, off by default since it can cap peak clocks): `GR_SUSTAINED=1` in `gr_env.txt` -> `Window.setSustainedPerformanceMode`.
+- **Thread placement**: the existing policy in `runtime/core/kernel.c` (not touched, owned by the Havok agent) pins GraviteMain+DrawThread to the
+  cores >= 90% of the fastest (cpu6-7 on the S25+), everything else to all 8 cores; with nothing else loaded that is already spread. The log now prints
+  `PERF placement: <thread>[tid] last cpu N, allowed <list>` every ~15 s for the hot threads so we can see where they really run.
+- **GPU line**: `PERF gpu busy X%, gpu clock Y MHz, battery temp, ADPF reports N` (kgsl `gpu_busy_percentage`, falls back to `gpubusy`; clock from
+  `gpuclk` / devfreq / `clock_mhz`). Lines with unreadable GPU counters are reduced to battery temp + ADPF report count (a count that keeps rising = hints are flowing).
+- **Defaults**: `GXM_RENDER_AREA=1` is now set natively when neither gr_settings.txt nor gr_env.txt sets it (set `GXM_RENDER_AREA=0` to compare).
+- Build: `-O2 -g0` gen (cap 3 jobs), Release runtime, two libs (30 fps gen, 60 fps gen60s2) as in section 5.
+
+Logs to send back (Share log in the in-game menu, or `gravityport.log`): the lines starting `ADPF:`, `cpu topology:`, `PERF fps`, `PERF host CPU`,
+`PERF cpu freq`, `PERF gpu`, `PERF placement`, and the `PERF   <thread>` table, from a ~2 minute run in a heavy area (city + fighting). Please also note
+the phone's Game Mode setting (Samsung: Game Booster / Settings > Advanced features > Game Launcher "performance"), whether battery saver was on, and if it
+was warm. Try `GR_SUSTAINED=1` and `GR_HINT=0` in `gr_env.txt` as A/B runs if the clocks still stay low.
+
+## 7. Wave 4 (Nov 28, 05:39): hang fix + gxm per-draw CPU pass + widescreen/touch  (APK only, install over the old one)
+
+APK: `android/friend_package/app-debug-arm64.apk` (48 MB, release, debug-signed so it updates in place; keeps data/saves).
+Built with both gen variants fully recompiled against the GSPIN/GBARRIER recomp (`gen` 30 fps and `gen60s2`, -O2 -g0, 3 jobs, no compile errors, no edits needed).
+Contents: Havok spin-loop hang fix (GSPIN/GBARRIER, rt_spin_wait backoff), sceGxmDraw CPU pass (25 -> ~9 us/draw on desktop), widescreen gameplay
+(launcher toggle "Widescreen gameplay", default ON, `GR_WIDESCREEN=1`; touch remapped via `gxm_present_rect`), ADPF/Game Mode from wave 3.
+
+What the tester needs: **only the APK.** Shaders now ship inside the APK (`assets/shaders`, 1235 files = current `shadertool/out` *.spv/*.json, 14 widescreen
+fragment shaders regenerated). `MainActivity.extractShaders()` (runs before the native thread starts) copies them to `<files>/shaders` whenever the APK
+was updated (stamp file `shaders/.apkstamp` = package lastUpdateTime), overwriting the old ones. So the old `friend_package/support/shaders` folder
+does NOT need re-copying (it was also refreshed from shadertool/out for completeness). `package_apk.sh` stages `shadertool/out/*.spv|json` into
+`app/src/main/assets/shaders` (git-ignored) before Gradle; rebuild shaders -> rerun `package_apk.sh`.
+
+Smoke test (x86_64 AVD `grport`, arm64 translation): installed over the old build, launcher OK, Play -> shaders extracted (1236 files + stamp),
+gr_settings has GR_WIDESCREEN=1, log "GXM: widescreen on: aspect 2.2222", camera aspect patched at BeginScene, health warning -> opening island scene,
+no crash/native signal in ~100 s (emulated fps is meaningless: 3-30). Not verified: touch alignment, anything on real hardware.
+
+Logs to send back: Share Log after ~2 min of play in the city (fighting if possible) -> the `PERF fps`, `PERF host CPU`, `PERF cpu freq`, `PERF gpu`,
+`PERF placement` lines and the `PERF   <thread>` table (compare DrawThread/VisibilityTestThread CPU% and sceGxmDraw % with the previous 69%/65%),
+plus `GXM:` profile lines. Also report: any hang (screen frozen > 10 s), whether touch/HUD buttons line up in widescreen, floating reticle and comic panels.
+
+## 8. Wave 5 (Nov 28): in-app import, icon, gxm crash fix, crash base address
+- Import flow, formats and key handling: section 1 / 1.2. Emulator test (x86_64 AVD `grport`, arm64 APK through translation): pkg + work.bin pushed to
+  Downloads, picked through the system picker, import finished in ~1 minute, 214 files + ELF sha OK, Play booted and streamed assets from the imported data.
+- `libgrimport.so` is a separate small lib (build: `nativebuild/import-<abi>` standalone CMake, or via the main CMake `add_subdirectory(import)`); `package_apk.sh`
+  stages it and `meta/functions.json` (-> `assets/meta`, git-ignored) into the APK.
+- APK includes the gxm crash fix (fragment-program dedupe + HUD anchor inheritance): both gen variants relinked against the current rt_gxm before packaging.
+- `crash_report` (runtime/core/rt_log.c) now also logs `CRASH: pc is in <lib>, load base <addr>, offset in lib <hex>` on Android (dladdr), so crash logs can be
+  symbolised with `llvm-addr2line -e libgravityport.so <offset>` (use the unstripped lib from nativebuild).
+- Icon: cat centred by the visual bounding box, adaptive foreground scaled 0.50 -> 0.54 of the 108 dp layer (farthest point stays inside the 72 dp visible circle).
+
+## 9. Wave 6 (Nov 28): gxm perf round 2 + codegen speed  (APK only, install over the old one)
+APK: `android/friend_package/app-debug-arm64.apk` (release, debug-signed -> updates in place, keeps data/saves/settings; no re-import needed).
+Built with `android/build_native.sh arm64-rel gen`, `arm64-rel60 gen60s2` (both fully recompiled, -O2 -g0, because `runtime/guest_fp.h` is included by every gen TU), then `android/package_apk.sh`.
+What changed for the tester (no new settings):
+- gxm: uniform buffers the shader does not use are skipped per draw (needs `assets/shaders/*.json`, already bundled and re-extracted on update), direct depth sampling (about half the depth copies gone), submit batching (~13 -> ~7 submits/frame). Desktop: ~16 -> ~9-11 us per sceGxmDraw.
+- codegen: native fp32 fast path for normal inputs (exact slow path otherwise; 0 mismatches over 1e9 pairs), direct-mapped `rt_lookup` table. Expected: less guest CPU in both 30 and 60 fps modes (GraviteMain/Havok/Draw threads).
+- Includes everything from waves 3-5 (hang fix, widescreen, import, crash fixes).
+Tester instructions: install the new APK over the old one (do NOT uninstall), Play as usual. Play ~2 min in the city (fighting if possible), then Back-hold menu -> Share Log and send it.
+Compare in the log: `PERF fps`, `PERF host CPU`, `PERF cpu freq`, `PERF gpu` lines, the `PERF   <thread>` table (DrawThread / VisibilityTestThread CPU% and sceGxmDraw %, wave 4 city: 69%/65%), the `GXM:` profile lines; also report hangs (>10 s frozen) and crashes.
+Build notes: no compile errors, no source edits needed. Libs grew (unstripped 65 -> 88 MB; in-APK 76 MB each) because of the inlined fp32 fast path, so the APK is ~64 MB (was 48 MB).
+Smoke test (x86_64 AVD `grport`, installed over the wave 5 APK): launcher OK, Play -> "GXM: widescreen on", opening apple-tree scene rendering ~2.5 min in, no native crash signal. Not verified on hardware.
+
+## 10. Wave 7 (Nov 28): controls round 2 (feedback_s25_6 items 7-11)
+Settings are in the launcher (Controls section) and mirrored in the in-game Back-hold menu where noted.
+- **Gravity Slide steering with the left stick (item 7)**: while L2+R2 (or the virtual L2/R2) are held, the two synthesised slide fingers move together
+  horizontally with left stick X (`platform_android.cpp: synth_touches_locked`). Max travel = `GR_SLIDE_STEER` x panel width (default 0.20, `0` = fingers
+  static as before; launcher slider "Gravity Slide stick steering", 0..60 %); the offset is slew-limited (1.6 panel widths/s) so the game sees a moving
+  finger, and both fingers keep their spacing (clamped to 0.02..0.98). Log line (max 1/s while steering): `slide steer: stick .. -> fingers x=..,..`.
+  CAVEAT: meta/gyro.md says the game's slide steering reads the device roll quaternion while both bottom corners are touched; the tester says the Vita steers by
+  moving the fingers. The default slide fingers moved from (0.10,0.90)/(0.90,0.90) to (0.22,0.90)/(0.78,0.90) so the pair has room to move (`GR_SLIDE_TOUCH` still overrides). Which one the game really uses is unverified; if the fingers do nothing, roll injection is the next step.
+- **Camera reset on R3 (item 8)**: `runtime/input/input.c put_ctrl`: R3 (without L3, so the L3+R3 gyro-recenter chord is unchanged) also sets the D-pad down bit,
+  which is the Vita camera reset. D-pad down still works. The touch controls have a "Cam" button (= R3).
+- **Cross = Yes on Yes/No popups (item 9)**: `runtime/input/input.c yn_cross_filter`. Detection: the game has two static instances of its YesNo window class
+  (vtable 0x8150f944): `0x81687b78` (Lua `yesnoView` / `yesnoWithPreGemCnt`, used by `Fn_Common_Yesno_Start` = quest/mission start) and `0x81687d68`
+  (`yesnoView_Sys`, pause menu "quit to title" and FUN_81118bf0). Popup is open when guest bytes `+0x0c` (scene built) and `+0x0d` (shown) are set, `+0x0f` (locked)
+  is clear and the word `+0x1ec` (result) is 0. A fresh Cross press (not one held while the popup appeared) writes `+0xe8 = 1`, which the window's update
+  (FUN_813cdb40) turns into result "Yes" exactly like the Yes tap; the game's own cancel (Circle, `DAT_81683ec8` bit 3) already answers No. Cross is masked from
+  the game while a popup is open. `GR_CROSS_YES=0` disables. Log: `Cross -> Yes on popup instance N`. Derived from the decompilation + the Lua scripts in the psarc
+  (sm01_a.lua / EventScript_Common.lua); NOT yet exercised in a running game (no quest popup reached on the desktop/emulator).
+- **Hide overlay buttons (item 10)**: launcher toggle "Hide overlay buttons" (pref `hide_overlay`) or `GR_HIDE_OVERLAY=1` in gr_env.txt; also toggled live in the Back-hold menu.
+  The menu always offers Share log / Recenter.
+- **On-screen touch controls (item 11)**: `TouchControls.java` (+ JNI `nativeTouchButton/nativeTouchStick` in MainActivity -> `platform_android.cpp`
+  g_vk_*/g_vstick, merged into `plat_get_input` like a gamepad, so L2+R2 slide, R2 dodge, stick multiplier, L3/R3 chords all work). One non-focusable PopupWindow per
+  control (split touch), so touches outside the controls still reach the game as Vita front touch. Layout (landscape): left stick bottom-left, face buttons
+  bottom-right, camera (right) stick left of them, "Cam" (R3) above it, L2/L1 and R2/R1 on the screen edges at 20-45 % height, Select/Start small at the bottom
+  centre; sizes scale with screen height (min 44 dp), semi-transparent, centre of the screen free. Setting: Auto (default: shown only while no gamepad is
+  connected, re-evaluated on plug/unplug), Always on, Off (launcher radio group, in-game Back-hold menu item cycles, `GR_TOUCH_CONTROLS=auto|1|0` in gr_env.txt).
+  L1/R1 = Vita L/R (R1 = float).
+
+## 11. Wave 7 tester build (Nov 28): HUD/aspect + render fixes + controls round 2  (APK only, install over the old one)
+APK: `android/friend_package/app-debug-arm64.apk` (63.7 MB, release, debug-signed -> updates in place, keeps data/saves/settings; do NOT uninstall, no re-import).
+Built with `android/build_native.sh arm64-rel gen`, `arm64-rel60 gen60s2` (both recompiled: `gen_002.c` changed by the widescreen marker patch), then `android/package_apk.sh`. No compile errors, no source edits. Shaders staged into the APK were verified byte-identical to `shadertool/out` (1235 files incl. the 14 regenerated fragpos shaders; push constants 112 B). `keys_private.h` present.
+Contents (since wave 6):
+- Widescreen: world-marker projection patch (FUN_8115751c always uses the 16:9 boot aspect); aspect selector in the launcher (Native / 16:9 / 21:9 / 4:3 / custom), narrow mode, per-widget HUD anchoring, perspective-UI (float reticle) fix.
+- Render: visibility-query fixes (skipped test -> visible, split accumulation, `GXM_VIS_HOLD=2`), main-menu white edge fix.
+- Controls: Gravity Slide stick steering (`GR_SLIDE_STEER`), R3 = camera reset, Cross = Yes on quest popup, hide-overlay option, on-screen touch controls (auto when no gamepad). Details in section 10.
+What to test: (1) float reticle no longer stretched; (2) HP bar does not jump/escape inside the quest circle; (3) pop-in of distant geometry (sky, tracks) - if still present, enable `GXM_VISLOG=1` in gr_env.txt and send the log; (4) Nevi arm (missing/flickering sub-object); (5) slide steering with the left stick during L2+R2 (does the character actually steer?); (6) Cross answers Yes on the quest start popup; (7) touch controls (visible without a gamepad, all buttons/sticks work, Cam button, hide-overlay option); (8) each aspect option, HUD alignment and touch alignment.
+Smoke test (x86_64 AVD `grport`, installed over wave 6): launcher shows Frame rate, Resolution, Aspect options (21:9, 4:3, custom...), Controls (slide steering, touch controls Auto/Always/Off); Play -> "GXM: widescreen on: aspect 2.2222", opening scene renders with the on-screen touch controls (no gamepad), no native crash signal after ~100 s. Not verified on hardware: reticle, HP bar, pop-in, slide steering, quest popup.
+Note: `package_apk.sh` printed "ninja: build log version is too new; starting over" and rebuilt arm64-rel fully (~10 min extra); harmless.
+
+## 12. 120 fps (experimental, Samsung S25+ 120 Hz panel)
+- Third native lib `libgravityport120.so` (= `gen120/`, from `meta/patches_120fps.json` + `meta/patches_widescreen_markers.json`, regenerated with
+  `python recomp/main.py --patches meta/patches_120fps.json --patches meta/patches_widescreen_markers.json --stage 2 --out gen120`), `Game120Activity`
+  (process `:game`, `android.app.lib_name=gravityport120`) and a third launcher radio "120 fps (experimental, needs a 120 Hz display)" (pref `framerate=120`,
+  `GR_FRAMERATE=120` in gr_settings.txt). 30/60 are unchanged.
+- Display: `Game120Activity.onCreate` sets `preferredDisplayModeId` (same physical size, refresh >= 119 Hz) and `preferredRefreshRate=120`; natively
+  `platform_android.cpp request_window_frame_rate()` calls `ANativeWindow_setFrameRateWithChangeStrategy(window, 120, FIXED_SOURCE, ONLY_IF_SEAMLESS)` (API 31, falls back
+  to `ANativeWindow_setFrameRate`, API 30; resolved with dlsym since minSdk is 29) whenever `GR_FRAMERATE >= 90`; the log shows `setFrameRate(120, FIXED_SOURCE) -> 0`.
+  Present mode is unchanged (gxm prefers MAILBOX > IMMEDIATE > FIFO; `GXM_PRESENT_MODE=fifo` forces FIFO). Pacing comes from the runtime's virtual vblank, not the swapchain.
+- ADPF target = 1000/120 = 8.33 ms automatically (`gr_perfhint.cpp` already derived it from `GR_FRAMERATE`).
+- APK size: 63.7 MB with 2 libs -> **91.5 MB with 3 libs** (each lib 76.7 MB uncompressed, ~14-27 MB compressed), far below the 200 MB limit, so ONE APK carries all
+  three variants (no separate flavour needed). Built 2026-11-28 with `build_native.sh arm64-rel120 gen120` + `package_apk.sh` (also rebuilt 30/60 libs for the gxm_display/platform_android change); install over the old APK, data is kept.
+  Desktop verification of gen120: 116.5-118 fps, normal game speed (meta/fps60_status.md). Untested on the S25+ itself. `android/package_apk.sh` stages `nativebuild/arm64-rel120` -> `libgravityport120.so` (falls back to the 60 fps lib with a warning).
+- Build: `android/build_native.sh arm64-rel120 gen120` then `android/package_apk.sh`.
+
+## 13. Wave 8 (Nov 29): slide steering by injected tilt + save import/export  (source only; APK NOT rebuilt, see below)
+- **Gravity Slide steering = injected roll (tester: the Vita steers by TILTING the console).** The platform layer sets `PlatInput.slide_active` / `slide_stick` (left stick X, -1..+1)
+  while the slide is active (Android: L2+R2 on a gamepad or the on-screen controls, in `synth_touches_locked`; desktop `platform_sdl.c`: gamepad L2+R2; test scripts: `GR_INPUT_SCRIPT=slide:T0-T1:stick`).
+  `runtime/input/input.c motion_update_locked/sceMotionGetState` (shared by both hosts) then adds a roll about the screen normal on top of the real phone tilt: target = -stick x `GR_SLIDE_TILT_DEG`
+  (stick right = clockwise roll = steer right; sign verified from decomp_018 `FUN_81435290`, gyro.md 3.2), smoothed (tau 60 ms in, 150 ms out, so it ramps in/out and is 0 after the slide).
+  It is applied consistently to `deviceQuat` (post-multiplied roll), `acceleration` (gravity vector rotated by -roll) and `angularVelocity.z` (+ roll rate). If the game re-anchors its relative orientation
+  (`DAT_8168c2b0`, camera-mode changes) while a roll is injected, the anchor is corrected so the injected roll does not become the new neutral.
+  Game side (decomp_018.c:39288-39330): steer = sign(x) * (|x| - 0.1) / 0.9 with x = sin(roll), so full-stick roll of 35 deg gives steer ~0.52, 45 deg ~0.67, 60 deg ~0.85 (the roll is NOT clamped to a full turn
+  before that formula; use a larger angle for sharper turns).
+- Settings: `GR_SLIDE_TILT_DEG` default **35** (launcher slider "Gravity Slide stick tilt", 0..70, pref `slide_tilt_deg`, 0 = off), `GR_SLIDE_STEER` default **0** (finger-moving alternative kept, slider 0..60 %).
+- **Save import / export** (Launcher -> "Save data"): "Import save (Vita3K / Vita folder or .zip)" opens a dialog -> `ACTION_OPEN_DOCUMENT_TREE` (folder) or `ACTION_OPEN_DOCUMENT` (zip);
+  "Export save (zip)" uses `ACTION_CREATE_DOCUMENT` (`gravity_rush_save.zip`, entries `save/data0000.bin`, `save/data0020.bin`, `save/sce_sys/...`). Code: `SaveTransfer.java`.
+  Import: finds the folder holding the save (any depth: the Vita3K `.../savedata/PCSA00011` folder, a parent of it, or the `save` folder of this port, also inside a zip), copies ONLY
+  `data<NNNN>.bin`, `sce_sys/sdslot.dat`, `sce_sys/slot<N>.bin` (whitelist -> no path traversal; empty files are skipped; needs a non-empty data file), stages them in `<files>/save_import_tmp`, then moves the old
+  `<files>/save` to `<files>/save_backup_<yyyyMMdd_HHmmss>/` (the 5 newest backups are kept) and renames the staged folder to `<files>/save`. Result dialog says what was imported / where the backup is.
+  Run while the game is not running (launcher only). Untested on a phone (no SAF picker on the desktop); the logic compiles (javac against android-35) and the runtime half is verified on desktop (runtime_core_status.md).
+- APK: not rebuilt in this wave, because meta/widescreen_status.md and meta/gxm_status.md have no section dated today (latest 2026-11-28), i.e. the other agents' runtime/gxm work is not confirmed finished. Build later with
+  `android/build_native.sh arm64-rel gen`, `arm64-rel60 gen60s2`, `arm64-rel120 gen120`, then `android/package_apk.sh` (one APK, all three variants).
+
+## 14. Wave 9 (Nov 29): tester APK rebuilt (APK only, install over the old one)
+APK: `android/friend_package/app-debug-arm64.apk` (91.5 MB, 3 native libs 30/60/120, release, debug-signed -> installs over the old APK, data/settings kept; do NOT uninstall).
+Built with `build_native.sh arm64-rel gen`, `arm64-rel60 gen60s2`, `arm64-rel120 gen120` + packaging. Contains: section 13 (slide steering = injected tilt from the stick, launcher "Export save (zip)" / "Import save" via SaveTransfer.java),
+Vita3K `sdslot.dat` support (runtime/core/stubs.c), START-skip media race fixes (runtime/media), and the final runtime/gxm of the HUD-anchoring and pop-in/120 draw-path agents (gxm lib compiled after their last edit, gxm_vk_draw.cpp 01:16). Shaders staged = byte-identical to `shadertool/out` (1235 files).
+Tester: install over the old APK; to send his save use Launcher -> Save data -> "Export save (zip)" (Android blocks copying from Android/data) and send the zip; slide steering now uses the left stick as tilt (slider "Gravity Slide stick tilt", default 35 deg).
+Build note: the ninja build logs were reset (version mismatch warnings) so the 30 fps build recompiled gen (without the .genlock, my mistake; the 60/120 builds held it). `package_apk.sh` would trigger another full rebuild for the same reason; the staging/gradle half was run by hand instead. Not tested on hardware.

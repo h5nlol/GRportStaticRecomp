@@ -390,7 +390,7 @@ def translate(gb: bytes):
         samplers[unit] = cube
     if ub_info:
         L.append('layout(std430, set = 0, binding = 0) readonly buffer GxmRing { uvec4 ring[]; };')
-    L.append('layout(push_constant) uniform GxmPC { uint ub_base[16]; vec4 fb; vec4 zv; } pc;')
+    L.append('layout(push_constant) uniform GxmPC { uint ub_base[16]; vec4 fb; vec4 zv;' + (' vec4 yv;' if frag and fc_used else '') + ' } pc;')   # yv (fragpos shaders only) = HUD y offset / y-scale correction for narrower-than-16:9 aspects (0 = stock)
     for unit, cube in sorted(samplers.items()):
         b = unit if frag else 16 + unit
         L.append(f'layout(set = 1, binding = {b}) uniform {"samplerCube" if cube else "sampler2D"} tex{unit};')
@@ -424,7 +424,7 @@ def translate(gb: bytes):
         L.append('}')
     L.append('void main() {')
     if frag and fc_used:
-        L.append('    vec4 fragpos = vec4(gl_FragCoord.xy * pc.fb.y, gl_FragCoord.z, gl_FragCoord.w);')
+        L.append('    vec4 fragpos = vec4((gl_FragCoord.x - pc.zv.z) * pc.fb.y * (1.0 + pc.zv.w), (gl_FragCoord.y - pc.yv.x) * pc.fb.y * (1.0 + pc.yv.y), gl_FragCoord.z, gl_FragCoord.w);')   # zv.zw = widescreen x offset / x-scale correction (0 = stock)
     for name, expr in ub_decl:
         L.append(f'    uint {name} = {expr};')
     for bank in (TEMP, PRIMATTR, OUTPUT, SECATTR, FPINTERNAL):

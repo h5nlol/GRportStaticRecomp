@@ -266,7 +266,20 @@ uint32_t g_axis_buttons = 0;
 /* ---- control mapping settings (gr_settings.txt / gr_env.txt) ---- */
 float g_stick_mult = 1.4f;          /* GR_STICK_MULT: left stick multiplier (clamped per axis) so omni-running reaches full speed */
 bool  g_ps4_controls = true;        /* GR_PS4_CONTROLS: L2/R2 -> synthesized touch gestures like Gravity Rush Remastered on PS4 */
-float g_slide_touch[4] = {0.10f, 0.90f, 0.90f, 0.90f};   /* GR_SLIDE_TOUCH=x1,y1,x2,y2: the two fingers of a Gravity Slide (normalised panel coords) */
+extern "C" int gxm_present_rect(float *x0, float *y0, float *x1, float *y1) __attribute__((weak));   /* runtime/gxm: where the presented image sits in the window (normalised) */
+float g_slide_touch[4] = {0.22f, 0.90f, 0.78f, 0.90f};   /* GR_SLIDE_TOUCH=x1,y1,x2,y2: the two fingers of a Gravity Slide (normalised panel coords) */
+/* Gravity Slide steering: while the slide touches are held, both synthesised fingers shift horizontally with the left stick X
+ * (like moving two fingers on the Vita). GR_SLIDE_STEER = max finger travel as a fraction of the panel width at full stick
+ * (default 0 = fingers stay static; the Vita steers by TILT, see GR_SLIDE_TILT_DEG in runtime/input). The offset is slew-limited so the game sees a finger *moving*, not teleporting. */
+float g_slide_steer = 0.0f;
+float g_slide_off = 0.0f;                  /* current common x offset of both fingers (panel fraction) */
+uint64_t g_slide_last_us = 0;
+constexpr float kSlideSlewPerSec = 1.6f;   /* max finger speed, panel widths per second */
+/* On-screen touch controls (MainActivity overlay -> JNI): virtual buttons / sticks, merged with the gamepad state. */
+uint32_t g_vk_buttons = 0;                 /* PLAT_BTN_* from virtual face buttons / Start / Select / L1 / R1 / R3 */
+bool     g_vk_l2 = false, g_vk_r2 = false; /* virtual L2 / R2 (PS4-remaster triggers) */
+float    g_vstick[4] = {0, 0, 0, 0};       /* virtual left x,y / right x,y in -1..1 */
+bool     g_vstick_on[2] = {false, false};
 std::atomic<uint64_t> g_present_count{0};   /* vkQueuePresentKHR calls (FPS overlay + perf log) */
 
 /* Physical trigger state (key events and/or analog axes). Vita L / R shoulders = Android L1 / R1. */
@@ -386,8 +399,9 @@ uint32_t map_android_keycode(int32_t keycode) {
 
 /* Re-derive PlatInput.buttons and advance the PS4-trigger gesture state machine. Caller holds g_input_lock. */
 void synth_update_locked(uint64_t now) {
-    bool l2 = g_key_l2 || g_axis_l2, r2 = g_key_r2 || g_axis_r2;
-    uint32_t b = g_key_buttons | g_axis_buttons;
+    bool l2 = g_key_l2 || g_axis_l2 || g_vk_l2, r2 = g_key_r2 || g_axis_r2 || g_vk_r2;
+    uint32_t b = g_key_buttons | g_axis_buttons | g_vk_buttons;
+    /* (R3 -> D-pad down camera reset is done in runtime/input/input.c) */
     if (!g_ps4_controls) {              /* plain mode: triggers act as the Vita shoulders as well */
         if (l2) b |= PLAT_BTN_L2;
         if (r2) b |= PLAT_BTN_R2;
@@ -419,10 +433,27 @@ void synth_update_locked(uint64_t now) {
 /* Append the synthesized touches (Gravity Slide corners, dodge swipe) to `out`. Caller holds g_input_lock. */
 void synth_touches_locked(PlatInput *out, uint64_t now) {
     if (!g_ps4_controls) return;
-    bool both = (g_key_l2 || g_axis_l2) && (g_key_r2 || g_axis_r2);
+    bool both = (g_key_l2 || g_axis_l2 || g_vk_l2) && (g_key_r2 || g_axis_r2 || g_vk_r2);
     if (both && out->front_count + 2 <= 8) {
-        out->front[out->front_count++] = { 9001, g_slide_touch[0], g_slide_touch[1] };
-        out->front[out->front_count++] = { 9002, g_slide_touch[2], g_slide_touch[3] };
+        float dt = g_slide_last_us ? std::min(0.1f, static_cast<float>(now - g_slide_last_us) * 1e-6f) : 0.0f;
+        g_slide_last_us = now;
+        float sx = std::clamp((static_cast<int>(out->lx) - 128) / 127.0f, -1.0f, 1.0f);
+        float target = g_slide_steer * sx;
+        float step = kSlideSlewPerSec * dt;
+        g_slide_off += std::clamp(target - g_slide_off, -step, step);
+        /* keep both fingers on the panel: shift them together, never squash their spacing */
+        float lo = 0.02f - std::min(g_slide_touch[0], g_slide_touch[2]), hi = 0.98f - std::max(g_slide_touch[0], g_slide_touch[2]);
+        float off = std::clamp(g_slide_off, std::min(lo, 0.0f), std::max(hi, 0.0f));
+        out->slide_active = 1; out->slide_stick = sx;   /* runtime/input injects the tilt roll (GR_SLIDE_TILT_DEG) */
+        out->front[out->front_count++] = { 9001, g_slide_touch[0] + off, g_slide_touch[1] };
+        out->front[out->front_count++] = { 9002, g_slide_touch[2] + off, g_slide_touch[3] };
+        static uint64_t last_log = 0;   /* touch event log: shows the steering offsets in the tester log (1 Hz max while steering) */
+        if (std::fabs(off) > 0.02f && now - last_log > 1000000) {
+            last_log = now;
+            gr_log(GR_LOG_INFO, "slide steer: stick %.2f -> fingers x=%.3f,%.3f (offset %+.3f)", sx, g_slide_touch[0] + off, g_slide_touch[2] + off, off);
+        }
+    } else {
+        g_slide_off = 0.0f; g_slide_last_us = 0;
     }
     if (g_swipe_active && out->front_count < 8) {
         float u = std::min(1.0f, static_cast<float>(now - g_swipe_start_us) / static_cast<float>(kSwipeDurUs));
@@ -610,8 +641,11 @@ void gr_platform_init(struct android_app *app, int sensor_looper_id) {
             fclose(ef);
         }
     }
+    /* tester-trial defaults (gr_settings.txt / gr_env.txt above win) */
+    setenv("GXM_RENDER_AREA", "1", 0);
     g_stick_mult = std::clamp(env_float("GR_STICK_MULT", 1.4f), 0.5f, 3.0f);
     g_ps4_controls = env_int("GR_PS4_CONTROLS", 1) != 0;
+    g_slide_steer = std::clamp(env_float("GR_SLIDE_STEER", 0.0f), 0.0f, 0.8f);
     if (const char *st = getenv("GR_SLIDE_TOUCH")) {
         float a[4]; if (sscanf(st, "%f,%f,%f,%f", &a[0], &a[1], &a[2], &a[3]) == 4) memcpy(g_slide_touch, a, sizeof(a));
     }
@@ -992,9 +1026,13 @@ int32_t gr_platform_handle_input_event(const AInputEvent *event) {
                     int32_t pid = AMotionEvent_getPointerId(event, i);
                     /* the renderer letterboxes the 960x544 picture into the window: map the touch into that rect */
                     float sc = std::min(static_cast<float>(w) / 960.0f, static_cast<float>(h) / 544.0f);
-                    float rw = 960.0f * sc, rh = 544.0f * sc;
-                    float px = std::clamp((AMotionEvent_getX(event, i) - (static_cast<float>(w) - rw) * 0.5f) / rw, 0.0f, 1.0f);
-                    float py = std::clamp((AMotionEvent_getY(event, i) - (static_cast<float>(h) - rh) * 0.5f) / rh, 0.0f, 1.0f);
+                    float rw = 960.0f * sc, rh = 544.0f * sc, ox = (static_cast<float>(w) - rw) * 0.5f, oy = (static_cast<float>(h) - rh) * 0.5f;
+                    {   /* widescreen: the renderer reports where the (wider) image really sits in the window */
+                        float a0, b0, a1, b1;
+                        if (gxm_present_rect && gxm_present_rect(&a0, &b0, &a1, &b1) && a1 > a0 && b1 > b0) { ox = a0 * w; oy = b0 * h; rw = (a1 - a0) * w; rh = (b1 - b0) * h; }
+                    }
+                    float px = std::clamp((AMotionEvent_getX(event, i) - ox) / rw, 0.0f, 1.0f);
+                    float py = std::clamp((AMotionEvent_getY(event, i) - oy) / rh, 0.0f, 1.0f);
                     if ((action_masked == AMOTION_EVENT_ACTION_UP ||
                          action_masked == AMOTION_EVENT_ACTION_POINTER_UP) &&
                         static_cast<int32_t>(i) == up_index) {
@@ -1116,7 +1154,24 @@ void gr_platform_toast(const char *msg) {
     env->DeleteLocalRef(cls);
 }
 
+/* GR_FRAMERATE >= 90 (the 120 fps build): tell SurfaceFlinger the content rate so the panel runs its 120 Hz mode (API 30/31 symbols, resolved at runtime; minSdk is 29) */
+static void request_window_frame_rate(ANativeWindow *w) {
+    const char *fr = getenv("GR_FRAMERATE"); int fps = fr ? atoi(fr) : 0;
+    if (fps < 90) return;
+    void *h = dlopen("libandroid.so", RTLD_NOW);
+    if (!h) return;
+    typedef int32_t (*PFN_strat)(ANativeWindow *, float, int8_t, int8_t);
+    typedef int32_t (*PFN_plain)(ANativeWindow *, float, int8_t);
+    PFN_strat fs = (PFN_strat)dlsym(h, "ANativeWindow_setFrameRateWithChangeStrategy");   /* API 31 */
+    PFN_plain fp = (PFN_plain)dlsym(h, "ANativeWindow_setFrameRate");                      /* API 30 */
+    int32_t r = -1000;
+    /* compatibility 1 = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE; change strategy 0 = ONLY_IF_SEAMLESS */
+    if (fs) r = fs(w, (float)fps, 1, 0); else if (fp) r = fp(w, (float)fps, 1);
+    gr_log(GR_LOG_INFO, "setFrameRate(%d, FIXED_SOURCE) -> %d (%s)", fps, r, fs ? "WithChangeStrategy" : fp ? "plain" : "unavailable");
+}
+
 static void set_window(ANativeWindow *w) {
+    if (w) request_window_frame_rate(w);
     pthread_mutex_lock(&g_win_lock);
     if (w) {
         if (g_window && g_window != w) g_surf_gen++;
@@ -1239,6 +1294,7 @@ static volatile int g_subopt_count = 0;
 static VKAPI_ATTR VkResult VKAPI_CALL wrap_queue_present(VkQueue q, const VkPresentInfoKHR *pi) {
     VkResult r = g_real_present(q, pi);
     g_present_count.fetch_add(1, std::memory_order_relaxed);
+    gr_hint_frame();
     if (r == VK_SUBOPTIMAL_KHR) {
         if (g_subopt_count++ == 0) gr_log(GR_LOG_INFO, "vkQueuePresentKHR: SUBOPTIMAL (display rotation handled by the compositor), suppressed");
         return VK_SUCCESS;
@@ -1332,6 +1388,8 @@ void plat_get_input(PlatInput *out) {
     pthread_mutex_lock(&g_input_lock);
     synth_update_locked(mono_us);
     *out = g_snap.input;
+    if (g_vstick_on[0]) { out->lx = norm_axis_to_u8(g_vstick[0], g_stick_mult); out->ly = norm_axis_to_u8(g_vstick[1], g_stick_mult); }
+    if (g_vstick_on[1]) { out->rx = norm_axis_to_u8(g_vstick[2]); out->ry = norm_axis_to_u8(g_vstick[3]); }
     synth_touches_locked(out, mono_us);
     memcpy(ra, g_raw_accel, sizeof(ra));
     memcpy(rg, g_raw_gyro, sizeof(rg));
@@ -1539,6 +1597,39 @@ Java_com_gravityport_app_MainActivity_nativeShouldShowRecenterButton(JNIEnv *env
     return (g_recenter_mode == RecenterMode::Button) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* ---- on-screen touch controls (MainActivity.TouchControls) ----
+ * id: 0 CROSS 1 CIRCLE 2 SQUARE 3 TRIANGLE 4 L1 (Vita L) 5 R1 (Vita R, float) 6 L2 7 R2 8 START 9 SELECT 10 R3 (camera reset) 11 L3 */
+extern "C" JNIEXPORT void JNICALL
+Java_com_gravityport_app_MainActivity_nativeTouchButton(JNIEnv *env, jobject thiz, jint id, jboolean down) {
+    (void)env; (void)thiz;
+    static const uint32_t kBits[12] = { PLAT_BTN_CROSS, PLAT_BTN_CIRCLE, PLAT_BTN_SQUARE, PLAT_BTN_TRIANGLE, PLAT_BTN_L2, PLAT_BTN_R2,
+                                        0, 0, PLAT_BTN_START, PLAT_BTN_SELECT, PLAT_BTN_R3, PLAT_BTN_L3 };
+    if (id < 0 || id >= 12) return;
+    gr_log(GR_LOG_INFO, "touch controls: button %d %s", static_cast<int>(id), down ? "down" : "up");
+    pthread_mutex_lock(&g_input_lock);
+    if (id == 6) g_vk_l2 = down;
+    else if (id == 7) g_vk_r2 = down;
+    else if (down) g_vk_buttons |= kBits[id];
+    else g_vk_buttons &= ~kBits[id];
+    synth_update_locked(now_us());
+    g_snap.input.timestamp_us = now_us();
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+/* which: 0 left stick, 1 right stick; x,y in -1..1 (y down = +1, like the Android axes); active=false releases the stick */
+extern "C" JNIEXPORT void JNICALL
+Java_com_gravityport_app_MainActivity_nativeTouchStick(JNIEnv *env, jobject thiz, jint which, jfloat x, jfloat y, jboolean active) {
+    (void)env; (void)thiz;
+    if (which < 0 || which > 1) return;
+    if (active != g_vstick_on[which]) gr_log(GR_LOG_INFO, "touch controls: %s stick %s", which ? "right" : "left", active ? "active" : "released");
+    pthread_mutex_lock(&g_input_lock);
+    g_vstick_on[which] = active;
+    g_vstick[which * 2] = active ? x : 0.0f;
+    g_vstick[which * 2 + 1] = active ? y : 0.0f;
+    g_snap.input.timestamp_us = now_us();
+    pthread_mutex_unlock(&g_input_lock);
+}
+
 /* ================= menu (back long-press), FPS counter, perf summary ================= */
 void gr_platform_show_menu(void) {
     JNIEnv *env = thread_env();
@@ -1635,8 +1726,8 @@ void *perf_thread_main(void *) {
         }
         prev = cur;
         std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.pct > b.pct; });
-        char line[700]; int o = snprintf(line, sizeof line, "PERF host CPU total %.0f%% (100%% = one core), %zu threads; top:", total, cur.size());
-        for (size_t i = 0; i < rows.size() && i < 9 && rows[i].pct >= 1.0; i++)
+        char line[1100]; int o = snprintf(line, sizeof line, "PERF host CPU total %.0f%% (100%% = one core), %zu threads; top:", total, cur.size());
+        for (size_t i = 0; i < rows.size() && i < 16 && rows[i].pct >= 0.5; i++)
             o += snprintf(line + o, sizeof line - o, " %s[%d]=%.0f%%", rows[i].t.comm, rows[i].t.tid, rows[i].pct);
         gr_log(GR_LOG_INFO, "%s", line);
 
@@ -1650,9 +1741,10 @@ void *perf_thread_main(void *) {
         }
         if (fo) gr_log(GR_LOG_INFO, "PERF cpu freq:%s", fl);
         long bt = read_long_file("/sys/class/power_supply/battery/temp");
-        long gb = read_long_file("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
-        long gc = read_long_file("/sys/class/kgsl/kgsl-3d0/gpuclk");
-        if (bt >= 0 || gb >= 0 || gc >= 0) gr_log(GR_LOG_INFO, "PERF battery temp %.1fC, gpu busy %ld%%, gpu clock %ld MHz", bt / 10.0, gb, gc / 1000000);
+        long gb = gr_gpu_busy_pct();
+        long gc = gr_gpu_clock_mhz();
+        if (gb >= 0 || gc >= 0) gr_log(GR_LOG_INFO, "PERF gpu busy %ld%%, gpu clock %ld MHz, battery temp %.1fC, ADPF reports %d", gb, gc, bt / 10.0, gr_hint_reports());
+        else if (bt >= 0) gr_log(GR_LOG_INFO, "PERF battery temp %.1fC (gpu counters unreadable), ADPF reports %d", bt / 10.0, gr_hint_reports());
         gr_log_flush();
     }
     return nullptr;
@@ -1661,6 +1753,7 @@ void *perf_thread_main(void *) {
 } // namespace
 
 void gr_platform_start_perf_thread(void) {
+    gr_hint_start();
     if (env_int("GR_PERF", 10) <= 0) return;
     pthread_t th;
     if (pthread_create(&th, nullptr, perf_thread_main, nullptr) == 0) pthread_detach(th);

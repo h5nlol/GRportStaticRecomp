@@ -123,6 +123,7 @@ static void fb_Run(GuestCtx *c) {
     if (!f || f->finished) { RET(0x80590002); return; }
     if (t_cur) { RET(0x80590004 /* SCE_FIBER_ERROR_PERMISSION */); return; }
     uint32_t retp = ARG(2);
+    if (f->started && f->thread && f->thread != kthread_self()) RT_LOGW("fiber '%s' migrates between threads (run)", f->name);
     f->thread = kthread_self();
     switch_to(c, f, ARG(1));
     if (retp) W32(c, retp, t_threadrec.incoming);
@@ -135,6 +136,7 @@ static void fb_Switch(GuestCtx *c) {
     if (!t_cur) { RET(0x80590004); return; }
     uint32_t runp = ARG(2);
     Fiber *self = t_cur;
+    if (f->started && f->thread && f->thread != kthread_self()) RT_LOGW("fiber '%s' migrates between threads (switch)", f->name);
     f->thread = kthread_self();
     switch_to(c, f, ARG(1));
     if (runp) W32(c, runp, self->incoming);

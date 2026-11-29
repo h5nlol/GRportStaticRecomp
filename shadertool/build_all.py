@@ -31,6 +31,10 @@ def one(path, opt=True):
     refl.update(format_version=FORMAT_VERSION, hash=h, gxp_size=len(gb), entry='main', spirv_file=f'{h}.spv',
                 spirv_sha1=hashlib.sha1(open(spv, 'rb').read()).hexdigest()[:16], spirv_size=os.path.getsize(spv))
     json.dump(refl, open(f'{HERE}/out/{h}.json', 'w'), indent=1, sort_keys=True)
+    try:
+        import ubextent; ubextent.patch_json(f'{HERE}/out/{h}.json', spv)   # uniform_buffers[].used_words (see ubextent.py)
+    except Exception as e:
+        rec['ubextent_error'] = f'{type(e).__name__}: {e}'
     rec.update(ok=True, stage=stage, spirv_size=refl['spirv_size'])
     return rec
 

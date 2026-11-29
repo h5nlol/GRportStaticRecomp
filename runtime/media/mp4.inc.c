@@ -32,7 +32,7 @@ typedef struct {
 } Mp4Trk;
 
 typedef struct {
-    int used;
+    int used, opening;
     MFile *f;
     Mp4Trk trk[MP4_MAX_TRK]; int ntrk;
     uint64_t dur_ms;
@@ -44,6 +44,7 @@ typedef struct {
 } Mp4H;
 static Mp4H g_mp4[MP4_MAX_H];
 static pthread_mutex_t g_mp4_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_mp4_locks_init;
 
 /* ---- tiny bit reader for the SPS ---- */
 typedef struct { const uint8_t *p; size_t n, pos; } MBits;
@@ -215,9 +216,23 @@ static int mp4_load(Mp4H *h) {
     return h->ntrk > 0 ? 0 : -1;
 }
 
-static Mp4H *mp4_get(uint32_t handle) {
+/* Slot mutexes are created once and never destroyed or overwritten: the game closes a movie (skip with START)
+ * from a different thread than the demux thread that may still be inside GetNextUnit/GetNextUnitData. Every entry
+ * point therefore takes the slot lock and re-validates `used` under it (Close frees the tables under the same lock). */
+static void mp4_init_locks(void) {
+    pthread_mutex_lock(&g_mp4_lock);
+    if (!g_mp4_locks_init) { for (int i = 0; i < MP4_MAX_H; i++) pthread_mutex_init(&g_mp4[i].lock, NULL); g_mp4_locks_init = 1; }
+    pthread_mutex_unlock(&g_mp4_lock);
+}
+/* returns the slot LOCKED, or NULL if the handle is not open */
+static Mp4H *mp4_lock(uint32_t handle) {
     int i = (int)handle - 1;
-    return (i >= 0 && i < MP4_MAX_H && g_mp4[i].used) ? &g_mp4[i] : NULL;
+    if (i < 0 || i >= MP4_MAX_H) return NULL;
+    if (!g_mp4_locks_init) mp4_init_locks();
+    Mp4H *h = &g_mp4[i];
+    pthread_mutex_lock(&h->lock);
+    if (!h->used) { pthread_mutex_unlock(&h->lock); return NULL; }
+    return h;
 }
 
 static void mp4_OpenFile(GuestCtx *c) {
@@ -225,31 +240,43 @@ static void mp4_OpenFile(GuestCtx *c) {
     MLOGI("sceMp4OpenFile(%s) alloc=%08x io=%08x buf=%08x size=%x a5=%x mode=%d", path ? path : "(null)", ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), (int)ARG(6));
     MFile *f = mfile_open(path);
     if (!f) { MLOGE("sceMp4OpenFile: cannot open '%s'", path ? path : ""); RET(0); return; }
+    if (!g_mp4_locks_init) mp4_init_locks();
     pthread_mutex_lock(&g_mp4_lock);
-    int idx = -1; for (int i = 0; i < MP4_MAX_H; i++) if (!g_mp4[i].used) { idx = i; break; }
-    if (idx < 0) { pthread_mutex_unlock(&g_mp4_lock); mfile_close(f); RET(0); return; }
-    Mp4H *h = &g_mp4[idx]; memset(h, 0, sizeof *h); h->used = 1; h->f = f; pthread_mutex_init(&h->lock, NULL);
+    int idx = -1;
+    for (int i = 0; i < MP4_MAX_H; i++) {
+        if (g_mp4[i].used || g_mp4[i].opening) continue;
+        idx = i; g_mp4[i].opening = 1; break;                  /* reserved; `used` is set only once the slot is ready */
+    }
     pthread_mutex_unlock(&g_mp4_lock);
+    if (idx < 0) { mfile_close(f); RET(0); return; }
+    Mp4H *h = &g_mp4[idx];
+    pthread_mutex_lock(&h->lock);
+    h->f = f; h->ntrk = 0; h->dur_ms = 0; h->cur = NULL; h->cur_size = h->cur_cap = 0; h->ever_enabled = 0; h->pending = 0; h->pend_trk = 0;
+    memset(h->trk, 0, sizeof h->trk);
     if (mp4_load(h) != 0) {
         MLOGE("sceMp4OpenFile: '%s' is not a supported MP4", path);
         for (int i = 0; i < h->ntrk; i++) mp4_free_trk(&h->trk[i]);
-        mfile_close(f); h->used = 0; RET(0); return;
+        mfile_close(f); h->f = NULL; h->opening = 0; pthread_mutex_unlock(&h->lock); RET(0); return;
     }
+    h->used = 1; h->opening = 0;
+    pthread_mutex_unlock(&h->lock);
     for (int i = 0; i < h->ntrk; i++) { Mp4Trk *t = &h->trk[i];
         MLOGI("  stream %d: %s codec %d %ux%u ch %u rate %u samples %u ts %u edit %lld", i, t->kind ? "audio" : "video", t->codec, t->width, t->height, t->ch, t->rate, t->n, t->timescale, (long long)t->media_time); }
     RET(idx + 1);
 }
 
 static void mp4_StartFileStreaming(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h) { RET(0x80460001); return; }
+    Mp4H *h = mp4_lock(ARG(0)); if (!h) { RET(0x80460001); return; }
     if (ARG(1)) GW32(c, ARG(1), h->ntrk);
     if (ARG(2)) GW64(c, ARG(2), h->dur_ms);
+    pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 
 static void mp4_GetStreamInfo(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); uint32_t idx = ARG(1), a = ARG(2);
-    if (!h || idx >= (uint32_t)h->ntrk || !a) { RET(0x80460001); return; }
+    Mp4H *h = mp4_lock(ARG(0)); uint32_t idx = ARG(1), a = ARG(2);
+    if (!h) { RET(0x80460001); return; }
+    if (idx >= (uint32_t)h->ntrk || !a) { pthread_mutex_unlock(&h->lock); RET(0x80460001); return; }
     Mp4Trk *t = &h->trk[idx];
     memset(G2H(a), 0, 0x158);
     GW32(c, a, t->kind); GW32(c, a + 4, t->codec);
@@ -262,17 +289,20 @@ static void mp4_GetStreamInfo(GuestCtx *c) {
         GW32(c, a + 0x38, t->rate); GW16(c, a + 0x4c, t->ch);
         memcpy(G2H(a + 0x50), "und", 4);
     }
+    pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 static void mp4_EnableStream(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); uint32_t idx = ARG(1);
-    if (!h || idx >= (uint32_t)h->ntrk) { RET(0x80460001); return; }
+    Mp4H *h = mp4_lock(ARG(0)); uint32_t idx = ARG(1);
+    if (!h) { RET(0x80460001); return; }
+    if (idx >= (uint32_t)h->ntrk) { pthread_mutex_unlock(&h->lock); RET(0x80460001); return; }
     h->trk[idx].enabled = ARG(2) ? 1 : 0; if (ARG(2)) h->ever_enabled = 1;
+    pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 static void mp4_Reset(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h) { RET(0x80460001); return; }
-    pthread_mutex_lock(&h->lock); h->pending = 0; for (int i = 0; i < h->ntrk; i++) h->trk[i].next = 0; pthread_mutex_unlock(&h->lock);
+    Mp4H *h = mp4_lock(ARG(0)); if (!h) { RET(0x80460001); return; }
+    h->pending = 0; for (int i = 0; i < h->ntrk; i++) h->trk[i].next = 0; pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 static int64_t mp4_pts(const Mp4Trk *t, uint32_t s, int with_cts) {
@@ -280,9 +310,9 @@ static int64_t mp4_pts(const Mp4Trk *t, uint32_t s, int with_cts) {
     return t->timescale ? v * 90000 / (int64_t)t->timescale : 0;
 }
 static void mp4_JumpPTS(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h) { RET(0x80460001); return; }
+    Mp4H *h = mp4_lock(ARG(0)); if (!h) { RET(0x80460001); return; }
     int64_t pts = (int64_t)ARG64(2);
-    pthread_mutex_lock(&h->lock); h->pending = 0;
+    h->pending = 0;
     for (int i = 0; i < h->ntrk; i++) { Mp4Trk *t = &h->trk[i]; uint32_t s = 0, best = 0;
         for (s = 0; s < t->n; s++) { if (mp4_pts(t, s, 1) > pts) break; if (t->sync[s]) best = s; }
         t->next = t->kind == 0 ? best : (s ? s - 1 : 0); }
@@ -290,20 +320,19 @@ static void mp4_JumpPTS(GuestCtx *c) {
     RET(0);
 }
 
-static int mp4_next(GuestCtx *c, Mp4H *h, uint32_t unit) {
+static int mp4_next(GuestCtx *c, Mp4H *h, uint32_t unit) {   /* h is locked on entry and on return */
     if (!h->ever_enabled) for (int i = 0; i < h->ntrk; i++) h->trk[i].enabled = 1;   /* nothing selected: deliver everything */
-    pthread_mutex_lock(&h->lock);
     if (h->pending) { media_sleep_ms(1); }          /* repeated peek (game could not allocate the buffer yet) */
     int pick = -1; uint64_t best = ~0ull;
     for (int i = 0; i < h->ntrk; i++) { Mp4Trk *t = &h->trk[i];
         if (!t->enabled || t->next >= t->n) continue;
         if (t->off[t->next] < best) { best = t->off[t->next]; pick = i; } }
-    if (pick < 0) { pthread_mutex_unlock(&h->lock); return 1; }   /* end of stream */
+    if (pick < 0) return 1;                                       /* end of stream */
     Mp4Trk *t = &h->trk[pick]; uint32_t s = t->next;     /* peek: advanced by GetNextUnitData */
     h->pending = 1; h->pend_trk = pick;
     uint32_t sz = t->size[s];
     uint8_t *raw = (uint8_t *)malloc(sz ? sz : 1);
-    if (mfile_read(h->f, t->off[s], raw, sz) != (int64_t)sz) { free(raw); pthread_mutex_unlock(&h->lock); return -1; }
+    if (mfile_read(h->f, t->off[s], raw, sz) != (int64_t)sz) { free(raw); h->pending = 0; return -1; }
     uint32_t outsz;
     uint32_t need = sz + (t->kind == 0 ? t->ps_len + (uint32_t)(sz / (t->nal_len > 0 ? t->nal_len : 1) * 4) + 16 : 0);
     if (need > h->cur_cap) { h->cur = (uint8_t *)realloc(h->cur, need); h->cur_cap = need; }
@@ -325,28 +354,28 @@ static int mp4_next(GuestCtx *c, Mp4H *h, uint32_t unit) {
     GW64(c, unit + 0x10, (uint64_t)(mp4_pts(t, s, 1) < 0 ? 0 : mp4_pts(t, s, 1)));
     GW64(c, unit + 0x18, (uint64_t)(mp4_pts(t, s, 0) < 0 ? 0 : mp4_pts(t, s, 0)));
     GW32(c, unit + 0x28, t->sync[s] ? 1 : 0); GW32(c, unit + 0x2c, (uint32_t)pick);
-    pthread_mutex_unlock(&h->lock);
     return 0;
 }
 static void mp4_GetNextUnit(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h || !ARG(1)) { RET(0x80460001); return; }
-    RET(mp4_next(c, h, ARG(1)));
+    Mp4H *h = mp4_lock(ARG(0)); if (!h || !ARG(1)) { if (h) pthread_mutex_unlock(&h->lock); RET(0x80460001); return; }
+    int rc = mp4_next(c, h, ARG(1));
+    pthread_mutex_unlock(&h->lock);
+    RET(rc);
 }
 static void mp4_GetNextUnitData(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h || !ARG(1)) { RET(0x80460001); return; }
-    pthread_mutex_lock(&h->lock);
-    memcpy(G2H(ARG(1)), h->cur, h->cur_size);
+    Mp4H *h = mp4_lock(ARG(0)); if (!h || !ARG(1)) { if (h) pthread_mutex_unlock(&h->lock); RET(0x80460001); return; }
+    if (h->cur_size && h->cur) memcpy(G2H(ARG(1)), h->cur, h->cur_size);
     au_hist_add(ARG(1), h->cur_size);
     if (h->pending) { h->trk[h->pend_trk].next++; h->pending = 0; }
     pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 static void mp4_Close(GuestCtx *c) {
-    Mp4H *h = mp4_get(ARG(0)); if (!h) { RET(0x80460001); return; }
-    pthread_mutex_lock(&g_mp4_lock);
+    Mp4H *h = mp4_lock(ARG(0)); if (!h) { RET(0x80460001); return; }
     for (int i = 0; i < h->ntrk; i++) mp4_free_trk(&h->trk[i]);
-    mfile_close(h->f); free(h->cur); pthread_mutex_destroy(&h->lock); memset(h, 0, sizeof *h);
-    pthread_mutex_unlock(&g_mp4_lock);
+    mfile_close(h->f); h->f = NULL; free(h->cur); h->cur = NULL; h->cur_size = h->cur_cap = 0;
+    h->ntrk = 0; h->pending = 0; h->used = 0;
+    pthread_mutex_unlock(&h->lock);
     RET(0);
 }
 static void mp4_ret0(GuestCtx *c) { RET(0); }

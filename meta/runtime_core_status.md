@@ -134,3 +134,81 @@ Older notes:
 Full parallelism by default (`cmake --build build`). gen/*.c compile at `-O1` (`GR_GEN_OPT`). If a build
 runs out of memory (each gen TU needs several GB), reconfigure with caps, e.g.
 `cmake -S . -B build -DGR_MAX_JOBS=6 -DGR_MAX_GEN_JOBS=2` (Ninja job pools; empty = unlimited).
+
+## Savedata / Continue (bug #11) — fixed 2026-11-28
+Root cause: "Continue" is a SceSaveDataDialog LIST/LOAD dialog (mode 2, dispType 2, 20 slots), not a direct load.
+Our stub only said "finished" with an all-zero result, so the game saw `slotInfo->isExist == 0` for the chosen slot and
+looped (sceSaveDataDialogInit about once per second, screen dimmed, nothing loaded). Saving already worked.
+Game save flow (decomp_005.c 0x8114f7fa..0x81150ff2): threads `savedata_sub_thr` entries 0x81150a93 (scan: SlotGetParam 0..N-1,
+found = rc 0, not-found = 0x80100641), 0x81150e47/0x81150e53 (save: DataSave {slot, SlotParam status=1} + items data%04d.bin
+and data0020.bin), 0x81150fd7/0x81150fe1 (load: SlotGetParam; if param.status == 0 -> sceIoOpen("savedata0:data%04d.bin"),
+sceIoGetstat, sceIoRead). On boot it also does a load probe of slot 20 (SLOT_NOT_FOUND is the expected, non-error answer).
+Changes (runtime/core/stubs.c only):
+- sceSaveDataDialogInit/Continue record mode/dispType/listParam; GetResult now fills {mode, result=OK, buttonId=1, slotId,
+  slotInfo{isExist, slotParam copy}}. LIST+LOAD auto-picks the newest existing slot (by slot modified time), LIST+SAVE the
+  focused slot; msg/error/progress dialogs auto-OK. Status stays FINISHED (2).
+- DataSave writes the slot param with status=0 (a completed save), size/modified time, and a "GRSLOT2" marker at +0x31C.
+  SlotGetParam returns the stored param; for legacy files without the marker (written by earlier builds, status=1) status is forced
+  to 0 so saves from the old APK keep loading.
+- Logging: `savedata: SlotGetParam(slot N)`, `param written`, `sceSaveDataDialogInit/Continue: mode/disp`, `GetResult -> slot`.
+- Debug: `GR_SAVE_SELFTEST=<path to a data0000.bin>` (or `1` for synthetic data) writes slot 0 through the real DataSave path at
+  sceAppUtilInit.
+Paths (unchanged, stable): savedata0: -> `<data root>/save/` (desktop `--data` dir, Android `files/save/`); files `data0000.bin`,
+`data0020.bin`, slot params `save/sce_sys/slot<N>.bin` (844 bytes).
+Verification (desktop, build_core, VK_LOADER_LAYERS_DISABLE='~implicit~'):
+- Before fix: tap Continue (GR_AUTOTOUCH="38-42/1.0:0.19,0.72", title card centre) -> dialog Init loop, no load.
+- After fix with a genuine game-written save (17842 B, "Episode 1: From Oblivion") -> Continue loads it and gameplay appears (~7 s later).
+- Save -> relaunch -> Continue round trip on the new write path: run 1 with GR_SAVE_SELFTEST (real data file) writes slot0 + data0000.bin;
+  run 2 (fresh process, same data dir) tap Continue -> dialog picks slot 0 -> `sceIoOpen(savedata0:data0000.bin)` -> Kat in the first
+  area with the "Mysterious Man" subtitle (frame in scratch). 
+- NOT verified: a natural in-game autosave from a fresh game. With the full-length intro movie now playing (ends ~267 s) the game reaches a
+  KaiwaDemo comic-dialogue screen (ep01_99_02k, JpegContext fibers) and does not advance with taps/CROSS up to 440 s, so autosave_mother
+  (which triggers the save) was never reached in 5 attempts. Needs media/input follow-up.
+Open observation: after Continue from the old save, one run (d3, ~87 s after boot) hung: GraviteMain WAIT hkSem, both HavokWorkerThreads
+spinning in guest code (FUN_81449400 / FUN_812fb7b4), no frames for 40+ s. Not seen in the later 60 s runs; likely a Havok/recompiler issue
+independent of savedata. Android needs no change (same io root); just rebuild the APK to include stubs.c.
+
+## START-skip crash (tester feedback #6 item 12) - Nov 28
+Repro attempts (desktop, build_skip, Continue/New Game scripts, scripts in port/mkrand.py, mkearly.py, skiprun.sh): ~25 runs of 110-360 s with
+randomised START (hold 0.03-0.5 s, every 0.1-6 s), START+CROSS and taps, covering the title movie (subtitlemovie.mp4), intro movie (ep00-01c.mp4),
+first alley free roam, KaiwaDemo (ep01_99_02k) and the ep01_01p / ComicDemo ep01_02c cutscene load. START in free roam opens the Pause menu and
+triggers the Kaiwa ~2 s later; skipping makes the game close AvPlayer movies early (AvPlayerClose fibers). NO crash, hang, missing function, Lua
+error or guest-heap exhaustion reproduced; RSS/commit stable (ws ~780 MB, private ~1.8 GB, flat over 200 s). Fibers never migrate threads
+(new warning added). So the tester crash is not reproducible on desktop; the tester logs contain no crash signature (log6 ends with a normal PAUSE).
+Races found by code audit in the skip path (skipping closes movies/decoders from a different thread than the demux/decode thread) and FIXED:
+- runtime/media/mp4.inc.c: sceMp4CloseFile freed the track tables, h->cur and DESTROYED+memset the slot mutex without taking it, while the game's
+  demux thread could be inside sceMp4GetNextUnit/GetNextUnitData (use-after-free / mutex destroyed while held -> SIGSEGV, most likely on a fast arm64
+  device). Now: slot mutexes are created once and never destroyed; every entry point (mp4_lock) locks the slot and re-validates `used` under the lock;
+  Close frees under the lock; OpenFile reserves a slot (`opening`) and publishes `used` only when fully loaded.
+- runtime/media/videodec.inc.c: sceAvcdecDecode/DecodeStop/DecodeFlush looked the decoder up BEFORE taking g_vd_lock; a concurrent sceAvcdecDeleteDecoder
+  (movie skipped) left d->h264 NULL/freed -> crash in h264_decode. Lookup now under the lock.
+- runtime/core/fiber.c: warning log if a fiber is resumed from a different host thread (GuestCtx is per host thread; would corrupt state).
+Verification: 6 more runs with the fixed build (3 early movie-skip 125 s, 3 Kaiwa/cutscene-phase 220 s): all ran to the timeout, 0 errors.
+Not verified on the phone; if crashes persist, the new Android crash log (with load base) is needed. Untested suspects: libatrac9/FAAD2 on garbage ES after a
+sndx stream restart, 16 MB mmap per never-finalised host fiber (virtual only).
+
+## Savedata: Vita / Vita3K `sce_sys/sdslot.dat` support (2026-11-29, runtime/core/stubs.c)
+Format comparison (sample: meta/tester/vita3k_fmt/..., a real Vita3K savedata folder; our tester save in port_save.zip turned out to be EMPTY: data0000.bin / data0020.bin are 0 bytes, nothing to compare, and the importer rejects empty files):
+- `data0000.bin` (magic "ggdL", 17842 B) and `data0020.bin` (42 B) are the game's own files and are byte-for-byte the same format on Vita3K and in our port (items written by the game through sceAppUtilSaveDataDataSave), no conversion.
+- Slot params: Vita3K keeps ALL slots in `sce_sys/sdslot.dat` (263168 B = 0x40400): header page `"SDSL"` + 0x100 (probably the slot-table size) at +8 (0x400 bytes, a used-slot byte table at 0x200, slot 0 = 1), then 256 slots of 0x400 bytes at `0x400 + id*0x400`.
+  The first 0x34C bytes of a slot are exactly our `SceAppUtilSlotParam` layout (status u32 @0 (=1 as written by the game), title[64] @4 "Auto-Save", subtitle[128] @0x44 "Episode 2: ...", detail[512] @0xC4, iconPath[64] @0x2C4,
+  userParam @0x304, sizeKiB @0x308, SceDateTime @0x30C) - the same offsets our slot<N>.bin uses (844 B file, `status` forced 0 + "GRSLOT2" marker @0x31C).
+- Runtime: new `slot_read_param()` (SlotGetParam, dialog GetResult/newest-slot pick, SlotSetParam) reads `save/sce_sys/slot<N>.bin` first and falls back to `sdslot.dat` (`sdslot_param()`: magic check, slot unused if the block is all zero or has no title and no date),
+  status forced to 0 and the marker set (the game only loads when status == 0). A copied Vita3K folder therefore works without conversion; a new in-game save writes slot<N>.bin which wins from then on. SlotSetParam on a sdslot-only slot materialises slot<N>.bin.
+- Verified (desktop, build_lk = librt_core/input rebuilt + prebuilt gen/gxm objects of build_hud2): the Vita3K sample copied as-is into `<data>/save/` (data0000.bin, data0020.bin, sce_sys/sdslot.dat, NO slot*.bin), Continue tap ->
+  `SlotGetParam(slot 0) -> found`, `sceSaveDataDialogGetResult: mode 2 -> slot 0 exists 1`, `sceIoOpen(savedata0:data0000.bin) -> fd 100`, game loads the "Episode 2" prologue cutscene (Kat/Dusty dialog).
+- Android side (import / export UI, backup): see android_build.md section 13.
+
+## Gravity Slide tilt injection (2026-11-29, runtime/input/input.c; platform sets slide_active)
+Already present from the earlier wave (PlatInput.slide_active/slide_stick), now finished: default `GR_SLIDE_TILT_DEG` 35, desktop platform (gamepad L2+R2) also sets slide_active + the two bottom-corner touches, diagnostic log
+`slide tilt: injected roll X deg, game q_rel (x y z w)` (2/s while a roll is injected). Desktop check with `GR_INPUT_SCRIPT="slide:75-83:1.0;slide:83-92:-1.0;..."` on the Vita3K save: roll ramps to -35.0 deg within ~0.5 s of the slide starting
+(stick right), the game's own q_rel (0x8168c2d0, computed from deviceQuat) becomes (0,0,-0.301,0.954) = rotZ(-35 deg), then +35.0 deg for stick left, and back to 0 after the slide. NOT verified: Kat visibly turning (this save is the
+prologue cutscene, no save available that reaches a Gravity Slide; the tester's port_save.zip is empty). The game-side formula is in android_build.md section 13.
+
+
+## Continue-after-death hang
+Symptom: after dying in a boss fight and pressing Continue, black loading screen forever (log meta/tester/pc_1129/out_test_death_hang.txt).
+Root cause: BackgroundFiber::Precedence sat "running" in sceKernelWaitThreadEnd (lr=8124d405, avPlayer stream terminate f_8124d36c). The game opens a movie (ep0803.mp4) on stage reload but closes it without Start, so the per-stream decoder thread slot ([stream+0x20]) is still 0 (only <0 is skipped by the guest). k_WaitThreadEnd resolved uid 0 to the calling thread (kt_get(0)==t_self) and waited for its own end forever (no wait_kind set, hence no WAIT in the dump). Everything else (Demux in FilterAu cond, sndx, FIOS idle, BackgroundFiber on its sema) was just downstream of that blocked Close fiber.
+Fix: runtime/core/kernel.c k_WaitThreadEnd returns SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID when the target is the calling thread (uid 0 or own uid); guest then logs the error and skips DeleteThread, continuing Close.
+Build: build_hang2/grport.exe (kernel.c.obj swapped into build_fb8's librt_core.a, linked with build_core 30 fps libgrgen.a). Verification pending: needs a human death+Continue (a grport instance was already running, so none started by agent); see meta/human_test_request.md.
+Note: the Demux thread of the unstarted movie stays blocked on its FilterAu cond (leaked thread + 128K mspace per aborted movie); harmless but not cleaned up.

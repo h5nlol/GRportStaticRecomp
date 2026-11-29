@@ -118,13 +118,15 @@ Program *gxp_register(uint32_t guest_addr) {
             }
             size_t k = t.find("\"uniform_buffers\"");
             if (k != std::string::npos) {
+                pr->ub_json = true;
                 size_t end = t.find(']', k);
                 for (size_t o = t.find('{', k); o != std::string::npos && o < end; o = t.find('{', o + 1)) {
                     size_t c = t.find('}', o); if (c == std::string::npos) break;
                     std::string ob = t.substr(o, c - o);
                     auto num = [&](const char *key, long dflt) { size_t q = ob.find(key); if (q == std::string::npos) return dflt; q = ob.find(':', q); return q == std::string::npos ? dflt : atol(ob.c_str() + q + 1); };
-                    long idx = num("\"index\"", -1), words = num("\"words\"", 0); bool mr = ob.find("\"memory_read\": true") != std::string::npos;
+                    long idx = num("\"index\"", -1), words = num("\"words\"", 0); if (idx >= 0 && idx < 16) pr->ub_listed |= 1u << idx; bool mr = ob.find("\"memory_read\": true") != std::string::npos;
                     if (mr && idx >= 0 && idx < 16 && words > 0 && words <= 4096) pr->ub_mem_words[idx] = (uint32_t)words;
+                    { long uw = num("\"used_words\"", 0); if (!mr && idx >= 0 && idx < 16 && uw > 0 && uw <= 16384) pr->ub_used[idx] = (uint32_t)uw; }
                     o = c;
                 }
             }

@@ -63,7 +63,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true   // libs are compressed in the APK (two ~50 MB libs: 30 fps + 60 fps) and extracted at install
+            useLegacyPackaging = true   // libs are compressed in the APK (three libs: 30, 60, 120 fps) and extracted at install
         }
     }
 }

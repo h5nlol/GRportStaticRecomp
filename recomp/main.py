@@ -182,12 +182,14 @@ def main(argv=None):
     ap.add_argument('--per-file', type=int, default=2000)
     ap.add_argument('--only', default=None, help='comma separated function addresses (debug)')
     ap.add_argument('--test-mode', action='store_true', help='flags live at exits (diff testing)')
-    ap.add_argument('--patches', default=None, help='patch set JSON (e.g. meta/patches_60fps.json)')
+    ap.add_argument('--patches', action='append', default=None, help='patch set JSON (e.g. meta/patches_60fps.json); repeatable, applied in order')
     ap.add_argument('--stage', type=int, default=1, help='apply patches with stage <= N')
     args = ap.parse_args(argv)
     t0 = time.time()
     im = Image(args.elf)
-    applied = apply_patches(im, args.patches, args.stage) if args.patches else []
+    applied = []
+    for pp in (args.patches or []):
+        applied += apply_patches(im, pp, args.stage)
     disc = Discovery(im)
     funcs = disc.run()
     print('discovery done in %.1fs: %d functions' % (time.time() - t0, len(funcs)))

@@ -2,6 +2,9 @@
 #include "rt.h"
 #include "../platform.h"
 #include <stdarg.h>
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
 #include <stdlib.h>
 #include <time.h>
 #ifdef _WIN32
@@ -154,6 +157,15 @@ static void crash_report(const char *what, void *pc, void *fault_addr) {
     uintptr_t img = 0;
 #ifdef _WIN32
     img = (uintptr_t)pc - (uintptr_t)GetModuleHandleA(NULL) + 0x140000000ull;   /* for addr2line -e grport.exe */
+#endif
+#ifdef __ANDROID__
+    {   /* load base of the lib containing the pc, so addr2line/ndk-stack can symbolise: offset = pc - base */
+        Dl_info dl; memset(&dl, 0, sizeof dl);
+        if (dladdr(pc, &dl) && dl.dli_fbase) {
+            img = (uintptr_t)pc - (uintptr_t)dl.dli_fbase;
+            rt_log(RT_LOG_ERROR, "CRASH: pc is in %s, load base %p, offset in lib %llx", dl.dli_fname ? dl.dli_fname : "?", dl.dli_fbase, (unsigned long long)img);
+        }
+    }
 #endif
     rt_log(RT_LOG_ERROR, "CRASH: %s at host pc %p (image %llx), fault address %p%s", what, pc, (unsigned long long)img, fault_addr, extra);
     if (g_logf) { dump_all(g_logf, pc); fflush(g_logf); }

@@ -128,11 +128,22 @@ uint64_t tex_hash_guest(const TexInfo &t) {
     const uint8_t *p = H(t.data);
     uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
     auto mix = [&](uint64_t v) { h ^= v; h *= 0xff51afd7ed558ccdull; h ^= h >> 32; };
-    if (n <= 32768) { uint32_t i = 0; for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); mix(v); } for (; i < n; i++) mix(p[i]); }
-    else {
+    const uint64_t M = 0x9FB21C651E98DF25ull;
+    uint64_t l[8] = { 0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull, 0x452821E638D01377ull, 0xBE5466CF34E90C6Cull, 0xC0AC29B7C97C50DDull, 0x3F84D5B5B5470917ull };
+    auto fold = [&]() { uint64_t r = 0; for (int i = 0; i < 8; i++) r ^= l[i] * (uint64_t)(2 * i + 1); mix(r); };
+    if (n <= 32768) {   /* every byte; 8 independent multiply chains */
+        uint32_t i = 0;
+        for (; i + 64 <= n; i += 64) { uint64_t v[8]; memcpy(v, p + i, 64); for (int k = 0; k < 8; k++) l[k] = (l[k] ^ v[k]) * M; }
+        fold();
+        for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); mix(v); } for (; i < n; i++) mix(p[i]);
+    } else {
         /* sample 4096 chunks of 16 bytes spread over the texture (cheap, may miss tiny partial updates) */
         const uint32_t chunks = 4096; uint64_t step = n / chunks;
-        for (uint32_t c = 0; c < chunks; c++) { uint64_t v0, v1; const uint8_t *q = p + (uint64_t)c * step; memcpy(&v0, q, 8); memcpy(&v1, q + 8, 8); mix(v0); mix(v1); }
+        for (uint32_t c = 0; c < chunks; c += 4) {
+            uint64_t v[8]; for (int k = 0; k < 4; k++) memcpy(v + 2 * k, p + (uint64_t)(c + k) * step, 16);
+            for (int k = 0; k < 8; k++) l[k] = (l[k] ^ v[k]) * M;
+        }
+        fold();
         uint64_t v; memcpy(&v, p + n - 8, 8); mix(v);
     }
     if (t.palette && (t.base == TBF_P8 || t.base == TBF_P4)) {

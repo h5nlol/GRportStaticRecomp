@@ -42,6 +42,37 @@ static void mkparents(const char *path) {
 }
 #define SLOTPARAM_SIZE 0x34C
 static void slot_file(char *out, size_t cap, uint32_t id) { snprintf(out, cap, "%s/save/sce_sys/slot%u.bin", io_data_root(), id); }
+/* Vita / Vita3K savedata folders keep all slot params in one sce_sys/sdslot.dat: "SDSL" header page (0x400 bytes, per-slot used bytes at 0x200),
+ * then 256 slots of 0x400 bytes at 0x400 + id*0x400, each starting with a SceAppUtilSlotParam (same 0x34C layout as our slot<N>.bin:
+ * status, title[64], subtitle[128], detail[512], iconPath[64], userParam, sizeKiB, SceDateTime @0x30C). A copied Vita3K folder works as is:
+ * slot<N>.bin (written by this runtime) wins, sdslot.dat is the fallback. Returns true if the slot exists; out gets SLOTPARAM_SIZE bytes
+ * (status forced 0 = valid, GRSLOT2 marker set) when out != NULL. */
+static bool sdslot_param(uint32_t id, uint8_t *out) {
+    if (id >= 256) return false;
+    char sf[1024]; snprintf(sf, sizeof sf, "%s/save/sce_sys/sdslot.dat", io_data_root());
+    FILE *f = fopen(sf, "rb"); if (!f) return false;
+    uint8_t hdr[8]; uint8_t sp[SLOTPARAM_SIZE]; bool ok = false;
+    if (fread(hdr, 1, 8, f) == 8 && memcmp(hdr, "SDSL", 4) == 0 && fseek(f, 0x400 + (long)id * 0x400, SEEK_SET) == 0
+        && fread(sp, 1, sizeof sp, f) == sizeof sp) {
+        for (size_t i = 0; i < sizeof sp && !ok; i++) if (sp[i]) ok = true;
+        if (ok) { uint16_t y; memcpy(&y, sp + 0x30C, 2); if (sp[4] == 0 && y == 0) ok = false; }   /* empty title and no date = unused slot */
+    }
+    fclose(f);
+    if (ok && out) { memcpy(out, sp, sizeof sp); memset(out, 0, 4); memcpy(out + 0x31C, "GRSLOT2", 8); }
+    return ok;
+}
+/* Read slot <id>'s param (SLOTPARAM_SIZE bytes, status normalised to 0). false = slot does not exist. */
+static bool slot_read_param(uint32_t id, uint8_t *out) {
+    char sf[1024]; slot_file(sf, sizeof sf, id);
+    FILE *f = fopen(sf, "rb");
+    if (f) {
+        size_t n = fread(out, 1, SLOTPARAM_SIZE, f); fclose(f);
+        if (n < SLOTPARAM_SIZE) memset(out + n, 0, SLOTPARAM_SIZE - n);
+        if (memcmp(out + 0x31C, "GRSLOT2", 8) != 0) memset(out, 0, 4);   /* legacy file: always valid */
+        return true;
+    }
+    return sdslot_param(id, out);
+}
 static void au_DataSave(GuestCtx *c) {
     /* (SceAppUtilSaveDataFileSlot *slot, SceAppUtilSaveDataDataSaveItem *items, uint num, mountPoint, SceSize *requiredKiB) */
     uint32_t slot = ARG(0), items = ARG(1), num = ARG(2);
@@ -89,21 +120,18 @@ static void au_DataSave(GuestCtx *c) {
     RET(0);
 }
 static void au_SlotGetParam(GuestCtx *c) {
-    char sf[1024]; slot_file(sf, sizeof sf, ARG(0));
-    FILE *f = fopen(sf, "rb");
-    RT_LOGI("savedata: SlotGetParam(slot %u) -> %s", ARG(0), f ? "found" : "SLOT_NOT_FOUND");
-    if (!f) { RET(0x80100641); return; }   /* SLOT_NOT_FOUND */
-    if (ARG(1)) {
-        size_t n = fread(G2H(ARG(1)), 1, SLOTPARAM_SIZE, f); (void)n;
-        if (memcmp((char *)G2H(ARG(1)) + 0x31C, "GRSLOT2", 8) != 0) W32(c, ARG(1), 0);   /* legacy file: always valid */
-    }
-    fclose(f);
+    uint8_t sp[SLOTPARAM_SIZE];
+    bool ok = slot_read_param(ARG(0), sp);
+    RT_LOGI("savedata: SlotGetParam(slot %u) -> %s", ARG(0), ok ? "found" : "SLOT_NOT_FOUND");
+    if (!ok) { RET(0x80100641); return; }   /* SLOT_NOT_FOUND */
+    if (ARG(1)) memcpy(G2H(ARG(1)), sp, SLOTPARAM_SIZE);
     RET(0);
 }
 static void au_SlotSetParam(GuestCtx *c) {
     char sf[1024]; slot_file(sf, sizeof sf, ARG(0));
     struct stat st;
-    if (stat(sf, &st) != 0) { RET(0x80100641); return; }
+    if (stat(sf, &st) != 0 && !sdslot_param(ARG(0), NULL)) { RET(0x80100641); return; }
+    mkparents(sf);
     FILE *f = fopen(sf, "wb");
     if (f && ARG(1)) fwrite(G2H(ARG(1)), 1, SLOTPARAM_SIZE, f);
     if (f) fclose(f);
@@ -117,6 +145,31 @@ static void au_DataRemove(GuestCtx *c) {
         char host[1024]; save_path(host, sizeof host, rel ? rel : "");
         remove(host);
         RT_LOGI("savedata: removed %s", rel ? rel : "?");
+    }
+    RET(0);
+}
+
+/* GR_SAVE_SELFTEST=1: on sceAppUtilInit write slot 0 (+ data0000.bin / data0020.bin) through the real
+ * sceAppUtilSaveDataDataSave path with synthetic data, to test save -> Continue without playing to an autosave. */
+static void au_Init(GuestCtx *c) {
+    if (getenv("GR_SAVE_SELFTEST")) {
+        uint32_t sv[6]; memcpy(sv, c->r, sizeof sv); uint32_t sp13 = c->r[13];
+        uint32_t slot = rt_galloc(16, 4), param = rt_galloc(SLOTPARAM_SIZE, 4), items = rt_galloc(0x80, 8);
+        uint32_t data = rt_galloc(4096, 4), path0 = rt_galloc(32, 4), req = rt_galloc(4, 4), stk = rt_galloc(16, 8);
+        memset(G2H(param), 0, SLOTPARAM_SIZE); memset(G2H(items), 0, 0x80);
+        W32(c, param, 1); strcpy((char *)G2H(param) + 4, "Auto-Save");
+        strcpy((char *)G2H(param) + 0x44, "Selftest save"); strcpy((char *)G2H(param) + 0xC4, "Synthetic");
+        uint32_t dsz = 4096;
+        for (int i = 0; i < 4096; i++) ((uint8_t *)G2H(data))[i] = (uint8_t)(i * 7);
+        FILE *rf = strlen(getenv("GR_SAVE_SELFTEST")) > 1 ? fopen(getenv("GR_SAVE_SELFTEST"), "rb") : NULL;   /* value = path of a real data file */
+        if (rf) { data = rt_galloc(1 << 20, 4); dsz = (uint32_t)fread(G2H(data), 1, 1 << 20, rf); fclose(rf); }
+        strcpy((char *)G2H(path0), "data0000.bin");
+        W32(c, slot, 0); W32(c, slot + 4, param);
+        W32(c, items, path0); W32(c, items + 4, data); W32(c, items + 8, dsz); W32(c, items + 0x18, 1);
+        c->r[0] = slot; c->r[1] = items; c->r[2] = 1; c->r[3] = 0; W32(c, stk, req); c->r[13] = stk;
+        au_DataSave(c);
+        RT_LOGI("savedata SELFTEST: DataSave -> %08x", c->r[0]);
+        memcpy(c->r, sv, sizeof sv); c->r[13] = sp13;
     }
     RET(0);
 }
@@ -178,13 +231,11 @@ static void sd_capture(GuestCtx *c, const char *what) {
 static void sd_Init(GuestCtx *c) { sd_capture(c, "sceSaveDataDialogInit"); }
 static void sd_Continue(GuestCtx *c) { sd_capture(c, "sceSaveDataDialogContinue"); }
 static bool slot_mtime(uint32_t id, uint64_t *key) {
-    char sf[1024]; slot_file(sf, sizeof sf, id);
-    FILE *f = fopen(sf, "rb"); if (!f) return false;
-    uint8_t sp[SLOTPARAM_SIZE]; size_t n = fread(sp, 1, sizeof sp, f); fclose(f);
-    uint64_t k = 0;
-    if (n == sizeof sp) { uint16_t dt[6]; memcpy(dt, sp + 0x30C, sizeof dt);
-        k = ((((((uint64_t)dt[0] * 13 + dt[1]) * 32 + dt[2]) * 24 + dt[3]) * 60 + dt[4]) * 60 + dt[5]); }
-    *key = k; return true;
+    uint8_t sp[SLOTPARAM_SIZE];
+    if (!slot_read_param(id, sp)) return false;
+    uint16_t dt[6]; memcpy(dt, sp + 0x30C, sizeof dt);
+    *key = ((((((uint64_t)dt[0] * 13 + dt[1]) * 32 + dt[2]) * 24 + dt[3]) * 60 + dt[4]) * 60 + dt[5]);
+    return true;
 }
 static void sd_Result(GuestCtx *c) {
     uint32_t r = ARG(0);
@@ -208,14 +259,11 @@ static void sd_Result(GuestCtx *c) {
     uint32_t si = R32(c, r + 0x10);
     int exists = 0;
     if (si) {
-        char sf[1024]; slot_file(sf, sizeof sf, slot);
-        FILE *f = fopen(sf, "rb");
-        exists = f != NULL;
+        uint8_t spd[SLOTPARAM_SIZE];
+        exists = slot_read_param(slot, spd);
         W32(c, si, exists);
         uint32_t sp = R32(c, si + 4);
-        if (sp && f) { size_t n = fread(G2H(sp), 1, SLOTPARAM_SIZE, f); (void)n;
-                       if (memcmp((char *)G2H(sp) + 0x31C, "GRSLOT2", 8) != 0) W32(c, sp, 0); }
-        if (f) fclose(f);
+        if (sp && exists) memcpy(G2H(sp), spd, SLOTPARAM_SIZE);
     }
     RT_LOGI("sceSaveDataDialogGetResult: mode %u -> slot %u exists %d", g_sd_mode, slot, exists);
     RET(0);
@@ -244,7 +292,7 @@ const RtExport rt_exports_core_stubs[] = {
     E(scePowerSetConfigurationMode, ret0), E(sceKernelSetGPO, ret0),
     E(sceScreenShotSetParam, ret0), E(sceScreenShotSetOverlayImage, ret0), E(sceScreenShotEnable, ret0),
     E(sceScreenShotDisable, ret0),
-    E(sceAppUtilInit, ret0), E(sceAppUtilShutdown, ret0), E(sceAppUtilSystemParamGetInt, au_SystemParamGetInt),
+    E(sceAppUtilInit, au_Init), E(sceAppUtilShutdown, ret0), E(sceAppUtilSystemParamGetInt, au_SystemParamGetInt),
     E(sceAppUtilSaveDataDataSave, au_DataSave), E(sceAppUtilSaveDataSlotGetParam, au_SlotGetParam),
     E(sceAppUtilSaveDataSlotSetParam, au_SlotSetParam), E(sceAppUtilSaveDataDataRemove, au_DataRemove),
     E(sceAppUtilDrmOpen, ret0), E(sceAppUtilDrmClose, ret0),

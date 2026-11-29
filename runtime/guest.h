@@ -118,6 +118,17 @@ G_INLINE uint32_t STREX64(GuestCtx *c, uint8_t *m, uint32_t a, uint64_t old, uin
 }
 #define GFENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
+/* Spin-wait support. Guest code that waits for another thread to change memory (Havok `while (job->state != 2);`,
+ * lock-free semaphore `ldrex; cmp; ble loop`) is a call-free loop of plain loads; the C compiler may hoist the
+ * loads out and turn it into an infinite loop (=> full hang). The recompiler marks every backward branch of a
+ * call-free loop: GBARRIER = compiler memory barrier (forces reloads); GSPIN additionally (store-free loops only)
+ * counts iterations and calls rt_spin_wait(level) every 1024 iterations so long spins yield/back off on the host
+ * instead of burning a core (level < 64 returns immediately: ~65k iterations are free). */
+#define GBARRIER() __asm__ __volatile__("" ::: "memory")
+void rt_spin_wait(uint32_t level);                 /* runtime/core/kernel.c */
+#define GSPIN(s) do { GBARRIER(); if (G_UNLIKELY(((++(s)) & 1023u) == 0)) rt_spin_wait((s) >> 10); } while (0)
+#define GYIELD() do { GBARRIER(); rt_spin_wait(64); } while (0)
+
 /* ---- bit helpers ---- */
 G_INLINE uint32_t ROR32(uint32_t x, uint32_t n) { n &= 31; return n ? (x >> n) | (x << (32 - n)) : x; }
 G_INLINE uint32_t CLZ32(uint32_t x) { return x ? (uint32_t)__builtin_clz(x) : 32u; }

@@ -1,4 +1,27 @@
-# 60 fps variant - status (2026-11-27)
+# 60 fps variant - status (2026-11-28)
+
+## UPDATE 2026-11-28: the 6 rejected sites are now patched (219/219), 120 fps set generated
+- `tools/patches60.py` keeps the generic "same insn, immediate-only" verifier, plus an explicit `SANCTIONED_REWRITES` table for the 6 form-changing sites
+  (orig bytes must match the ELF, orig and new disassembly must equal exact reviewed strings, same byte length):
+  fade rgba/alpha `vcvt.u32.f32 s0,s0` -> `..., #1` (x2 via 1 fixed-point fraction bit; 60.0f is not a vmov imm8), HUDFatal QTE `vcvt.s32.f32 ... #1`,
+  timer `r2*30` (`lsls #5; subs; subs`) -> `lsls.w lr,r2,#6; sub.w r2,lr,r2,lsl #2; nop.w` (`r2*60`, flags dead before the next `cmp.w`; same 12 bytes).
+  `meta/patches_60fps.json` now has 219 patches, 0 rejected (details: `meta/patches_60fps.md` section 2). No site had to be skipped as 30fps-shared.
+- `python tools/patches60.py` also writes `meta/patches_120fps.json` (EXPERIMENTAL, 219/219 verified, derive_120()). Recompiled with
+  `python recomp/main.py --patches meta/patches_120fps.json --stage 2 --out gen120` -> `gen120/` (generated only, NOT built, NOT run).
+  Values: dt 0x3c088889, 120.0, 625 ticks, Lua wait 0.25, challenge divisor 120, movt #0x3c08, fades/QTE `vcvt #2`, timers `r2*120`, HUDFatal 1200.
+  Runtime still needs a 120 Hz virtual vblank / present mode to use it (see "120 fps variant" below).
+- `gen60s2/` regenerated: `python recomp/main.py --patches meta/patches_60fps.json --stage 2 --out gen60s2` (~160 s; 21114 fns, 100% translated).
+  Generated code checked: `fp32_scale(..., 1)` at 4 sites (gen_000.c x3, gen_001.c x1), `(x << 6)`/`a - (r2 << 2)` in f_8111866a / f_81118796.
+- Build: `build60/` (GR_GEN_DIR=gen60s2, GR_GEN_OPT `-O1;-g0`, cache verified) built OK with `cmake --build build60 -j3`.
+- 340 s run (`GR_AUTOTOUCH="70-165/1.5:0.5,0.5;0.5,0.35;0.5,0.65"`, GR_FRAME_STATS=1, log `build60/run60b.out`, frames `meta/shots/frame_t*.png`):
+  no crash, 59-60 fps steady (frames counter 1678 -> 19498 over 303 s = 59.0 fps; "presented 21000 frames, 59.0 fps recently"), 0 display-queue stalls.
+  Log clock = wall + 10 s. Timeline: health warning plateau ~t=4..10.5 s (unchanged), opening 3D scene by ~25 s, movie fade-out (mean 249 -> 186 -> 173 -> 122 -> 0)
+  takes ~3 s at 97..100 s, movie ends (MovieAudioThread exit) at **261.7 s** (30 fps reference: ~267 s; ~5 s sooner because the 60 build boots/loads faster
+  and the movie is wall-clock driven), black -> fade-in 261.4-263.4 s (~2 s), then the static "Meow! (The paw icon...)" tutorial frame (mean 106.99, identical to the
+  reference screen, `meta/shots/frame_t300.0s.png`) reached at ~263.5 s and held to the end of the run (reference reached it "~300 s" at its dump time).
+  Fade durations in wall seconds (about 2-3 s) look like the intended ones rather than 2x faster (~1 s) or 2x slower; no pixel-exact 30 fps comparison exists
+  (the only 30 fps run, build60/run30.out, was the stalling 20 fps one). The fade/QTE/timer sites are only truly exercised by gameplay, which is still behind the Meow tutorial.
+
 
 ## Result
 `gen60s2` (stage 1+2) boots and runs at **59-60 fps steady** on the desktop build (display `frames:` counter, 1 s buckets, 100 s run,
@@ -38,15 +61,26 @@ cmake --build build60 -j3
    combat) is not reachable yet because of the movie blocker, so stage-2 inlined sites (QTE, fades, timers, the 6 rejected patches) are untested in game.
    Re-verify once past the intro: subtitle duration, screen fades (s2_screenfade_*, currently rejected = not applied, fades will run 2x fast in gen60s2),
    QTE/HUD scale and `SetMin/SetMax` timers (rejected `s2_timer_*` = 2x-wrong), challenge timer.
-3. The 6 rejected stage-2 patches (see patches_60fps.md) are NOT applied in gen60s2: screen fade rgba/alpha scale, 2 HUD QTE scales, 2 timer mul-by-60 sites.
-   Expect fades and those timers to be wrong at 60 until `recomp` gets an opt-in to apply them (valid encodings, documented there).
+3. (Resolved 2026-11-28, see UPDATE at top: the 6 formerly rejected stage-2 patches are applied.)
 4. Frame dumps run via `GR_DUMP_FRAMES` use wall seconds since boot (log clock starts at 10.0 s).
 
-## 120 fps variant (not built)
-Same mechanism, scaled further. In `tools/patches60.py` (generates meta/patches_60fps.json) add a `--fps 120` target and recompile with `recomp --patches ... --stage 2`:
-- `DAT_81528280` (master dt): 1/120 = `0x3c088889`; `DAT_81528284` (fps Hz): `120.0f = 0x42f00000`; `DAT_81528288` (75 kHz ticks per frame): 625 = `0x00000271`.
-- Lua `wait` const at 0x815a41ee: 0.25 (`0x3e800000`) (original 1.0 at 30, 0.5 at 60). Challenge timer divisor 0x81527d90: 120.
-- Stage 2: every `movt #0x3d08` (1/30 hi half) becomes 1/120 (`#0x3c08`), the ~24 core sites and `vcvt`/mul-by-60 rewrites scale x4 instead of x2
-  (60.0f does not fit a vmov imm8 so these go through literal/`vcvt ..., #n` forms; mul-by-60 -> mul-by-240).
-- Display: the virtual vblank must become 120 Hz (`display_vcount`, `display_wait_vblank` in runtime/gxm) and the cap flag stays 1 (one vblank per frame at 120 Hz);
-  present mode must be MAILBOX/IMMEDIATE or a 120 Hz display. Physics (Havok step) and animation are driven by dt so should follow; CPU cost per frame must stay < 8.3 ms.
+## 120 fps variant (EXPERIMENTAL; desktop-verified 2026-11-28)
+- `gen120/` regenerated with the later recomp changes (GSPIN) and the widescreen marker patch:
+  `python tools/patches60.py` (219/219 verified vs the ELF, rewrites patches_60fps/120fps.json), then
+  `python recomp/main.py --patches meta/patches_120fps.json --patches meta/patches_widescreen_markers.json --stage 2 --out gen120` (374 s, 21114 fns, 100% translated; the
+  patcher checks every original byte against the ELF, "applied 219 + 1 entries"). Data patches at boot: dt 0x3c088889 (1/120), 120.0 Hz, 625 ticks, Lua wait 0.25, challenge divisor 120.
+- Runtime: `runtime/gxm/gxm_display.cpp` has `g_vhz` (virtual vblank rate, 60 default; 120 when `GR_FRAMERATE >= 90`, logged `GXM: virtual vblank: 120 Hz`):
+  used by `display_vcount`, `display_wait_vblank` (stage-1 patch makes the game call Multi(1) = one vblank per frame, now 8.33 ms), `display_wait_displayed` and the
+  "far behind" catch-up threshold. No other 60 Hz assumptions exist (the game never reads a vcount; no other runtime/core timer is tied to 60). 30/60 unchanged.
+  Present mode: the gxm swapchain already prefers MAILBOX > IMMEDIATE > FIFO (never blocks), pacing is the virtual vblank; on a 120 Hz panel MAILBOX shows every frame.
+  Android: `ANativeWindow_setFrameRateWithChangeStrategy(120, FIXED_SOURCE)` + Game120Activity `preferredDisplayModeId`/`preferredRefreshRate` (see android_build.md section 12).
+- Desktop build: `build120/` (`-DGR_GEN_DIR=gen120 "-DGR_GEN_OPT=-O1;-g0"`, `cmake --build build120 -j3`, no errors). Run:
+  `GR_FRAMERATE=120 GR_FRAME_STATS=1 GR_AUTOTOUCH="70-165/1.5:0.5,0.5;0.5,0.35;0.5,0.65" grport.exe --data data` (log `build120/run120.out`, frames `build120/shots/`).
+  Result (330 s run): **116.5-118 fps steady** (min 116.5 over 10 s windows; 36900 frames in the first 328 s; ~2.5% under 120 from vblank sleep jitter, no stalls, 0 display-queue timeouts), no crash.
+  Game speed normal (same wall-clock timeline as the 60 build; per-second mean-brightness logs side by side):
+  health warning plateau 12.9-17.9 s (60 build 12.7-17.7 s); opening 3D scene at 25.0 s (60: 25.8 s); movie thread starts 97.05 s and exits at **258.7 s**
+  (60 build 261.7 s, 30 fps ref ~267 s; the movie is wall-clock driven, boot is faster); movie end fade-out ~3 s (60: ~3.5 s), black then fade-in ~1-2 s, then the same static
+  "Meow!" tutorial frame (mean 106.95 vs 106.99). Fades/QTE/timers of gameplay are still unexercised (gameplay is behind the tutorial), same caveat as the 60 build.
+  CPU cost per frame must stay < 8.3 ms: on the desktop the intro scenes fit; the S25+ in heavy city scenes is unknown (the 60 fps build was not always at 60 there).
+- Android: arm64 APK with all three libs built (`android/friend_package/app-debug-arm64.apk`, 91 MB). NOT verified on a real 120 Hz phone: check the log for
+  `setFrameRate(120, FIXED_SOURCE) -> 0`, `virtual vblank: 120 Hz`, `ADPF ... 8.33 ms`, and `PERF fps`.

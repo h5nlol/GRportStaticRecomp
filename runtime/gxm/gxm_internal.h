@@ -122,6 +122,8 @@ struct Program {
     uint32_t default_words = 0;                  /* default uniform buffer size in 32-bit words */
     uint32_t ub_mem_words[16] = {0};            /* memory-read buffers: exact word count from the shader JSON (0 = unknown) */
     uint32_t ub_words[16] = {0};                 /* per buffer index, words (from containers), 0 = unknown */
+    uint32_t ub_listed = 0; bool ub_json = false;   /* bitmask of buffer indices the shader JSON lists (= the only ones the SPIR-V can read); ub_json: sidecar parsed */
+    uint32_t ub_used[16] = {0};                  /* per buffer index: highest constant-indexed word the SPIR-V reads (JSON used_words, shadertool/ubextent.py); 0 = unknown/dynamic -> full size */
     uint32_t tex_used = 0;                       /* bitmask of sampler units used */
     uint32_t cube_mask = 0;                      /* bitmask of cube samplers */
     VkShaderModule module = VK_NULL_HANDLE;
@@ -207,6 +209,10 @@ struct Ctx {
     /* visibility */
     uint32_t vis_buffer = 0, vis_stride = 0, vis_index = 0; bool vis_enable = false; uint32_t vis_op = 0;
     bool in_scene = false;
+    /* draw-path memo of the last texture descriptor set (vk_draw get_texture_set): valid while no texture was set (tex_gen), same programs / pass */
+    uint32_t tex_gen = 1;
+    struct { const void *vp = nullptr, *fp = nullptr, *col = nullptr; uint64_t gen = 0; uint32_t tgen = 0; bool fp_on = false, self = false; } smemo;   /* "draw samples the surface it renders into" result */
+    struct { const void *vp = nullptr, *fp = nullptr; uint64_t pass = 0, att = 0, set = 0; uint32_t gen = 0; int fetch = 0; } tmemo;
 };
 
 /* ------------------------------------------------------------------------------------------------ */

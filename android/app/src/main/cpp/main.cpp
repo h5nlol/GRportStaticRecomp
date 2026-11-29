@@ -31,7 +31,7 @@ void android_main(struct android_app *app) {
     );
 
     if (!gr_platform_has_game_data()) {
-        gr_platform_toast("Gravity Rush: game data missing - see android_build.md (ux0/app/PCSA00011 + eboot.bin.elf)");
+        gr_platform_toast("Gravity Rush: game not imported yet - open the launcher and import the .pkg");
         gr_log(GR_LOG_ERROR, "no game data; waiting (copy the files, then relaunch)");
         while (!plat_should_quit()) { plat_pump_events(); usleep(50000); }
         gr_platform_shutdown();

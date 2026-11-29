@@ -23,6 +23,9 @@
 #include "../core/nid_ids.h"
 #include "../platform.h"
 #include "input.h"
+/* runtime/gxm: fraction of the screen width covered by the centred 16:9 UI when widescreen rendering is on (weak: absent in builds without gxm) */
+extern float gxm_hud_fraction(void) __attribute__((weak));
+extern float gxm_hud_fraction_y(void) __attribute__((weak));   /* narrow aspects (4:3): the UI is a vertically centred band of the image */
 
 #define E(name, fn) { NID_##name, #name, fn }
 
@@ -32,6 +35,7 @@ static int   g_cfg_init;
 static float g_rear[4][4]; static int g_rear_n;
 static float g_gyro_sens = 1.0f, g_accel_sign = 1.0f, g_gyro_unit = 1.0f;
 static int   g_gyro_invert, g_quat_mode;
+static float g_slide_tilt_deg = 35.0f;   /* GR_SLIDE_TILT_DEG: roll injected at full left-stick during a Gravity Slide */
 static InpSourceFn g_test_src;
 
 static float envf(const char *n, float d) { const char *s = getenv(n); return s && *s ? (float)atof(s) : d; }
@@ -44,6 +48,8 @@ static void cfg_init(void) {
     g_gyro_unit = envf("GR_GYRO_UNIT", 1.0f);
     g_gyro_invert = (int)envf("GR_GYRO_INVERT", 0);
     g_quat_mode = (int)envf("GR_MOTION_QUAT_MODE", 1);
+    g_slide_tilt_deg = envf("GR_SLIDE_TILT_DEG", 35.0f);
+    if (g_slide_tilt_deg < 0.0f) g_slide_tilt_deg = 0.0f; else if (g_slide_tilt_deg > 80.0f) g_slide_tilt_deg = 80.0f;
     const char *r = getenv("GR_REAR_REGIONS");
     while (r && *r && g_rear_n < 4) {
         float a, b, c, d; int n = 0;
@@ -114,6 +120,7 @@ static uint64_t now_us(void) { return rt_time_us(); }
  *   tap:T0:x,y                     front touch for 150 ms, x,y normalised 0..1
  *   swipe:T0:x0,y0>x1,y1:dur       front touch moving linearly (dur seconds)
  *   stick:T0-T1:lx,ly[,rx,ry]      sticks 0..255 (128 = centre)
+ *   slide:T0-T1:stick              Gravity Slide tilt steering active with left-stick x = stick (-1 left .. +1 right)
  *   gyro:T0-T1:gx,gy,gz            gyro rad/s injected (has_motion=1), optional accel via ",ax,ay,az"
  * Loops are not supported; use many items. */
 typedef struct { int kind; double t0, t1; uint32_t btn; float a[6]; } ScriptItem;
@@ -138,6 +145,7 @@ static void script_parse(void) {
         } else if (!strcmp(kind, "tap")) { s.kind = 2; sscanf(rest, "%f,%f", &s.a[0], &s.a[1]); s.a[2] = s.a[0]; s.a[3] = s.a[1]; }
         else if (!strcmp(kind, "swipe")) { s.kind = 2; float d = 0.3f; if (sscanf(rest, "%f,%f>%f,%f:%f", &s.a[0], &s.a[1], &s.a[2], &s.a[3], &d) < 4) continue; s.t1 = s.t0 + d; }
         else if (!strcmp(kind, "stick")) { s.kind = 3; s.a[2] = s.a[3] = 128; sscanf(rest, "%f,%f,%f,%f", &s.a[0], &s.a[1], &s.a[2], &s.a[3]); }
+        else if (!strcmp(kind, "slide")) { s.kind = 5; sscanf(rest, "%f", &s.a[0]); }
         else if (!strcmp(kind, "gyro")) { s.kind = 4; s.a[5] = 1; sscanf(rest, "%f,%f,%f,%f,%f,%f", &s.a[0], &s.a[1], &s.a[2], &s.a[3], &s.a[4], &s.a[5]); }
         else continue;
         g_scr[g_scr_n++] = s;
@@ -159,6 +167,7 @@ static void script_apply(PlatInput *p) {
                 p->front[p->front_count].id = 100 + i; p->front[p->front_count].x = (float)(s->a[0] + (s->a[2] - s->a[0]) * u);
                 p->front[p->front_count].y = (float)(s->a[1] + (s->a[3] - s->a[1]) * u); p->front_count++; } break;
         case 3: p->lx = (uint8_t)s->a[0]; p->ly = (uint8_t)s->a[1]; p->rx = (uint8_t)s->a[2]; p->ry = (uint8_t)s->a[3]; break;
+        case 5: p->slide_active = 1; p->slide_stick = s->a[0]; break;
         case 4: p->has_motion = 1; p->gyro[0] = s->a[0]; p->gyro[1] = s->a[1]; p->gyro[2] = s->a[2];
                 if (s->a[3] != 0 || s->a[4] != 0 || s->a[5] != 1) { p->accel[0] = s->a[3]; p->accel[1] = s->a[4]; p->accel[2] = s->a[5]; } else { p->accel[0] = p->accel[1] = 0; p->accel[2] = 1; } break;
         }
@@ -169,9 +178,41 @@ static void script_apply(PlatInput *p) {
 static int g_ctrl_mode = 1;
 static uint64_t g_ctrl_ts;
 
+/* Cross = "Yes" on the game's Yes/No popups (quest start, retire, quit to title ...). On the Vita the answer is a tap on the Yes button.
+ * Detection: the game has two static instances of its YesNo window class (vtable 0x8150f944, ctor in decomp_004 FUN_81118b40 area):
+ *   0x81687b78  Lua yesnoView() / yesnoWithPreGemCnt()  -> mission start, event scripts
+ *   0x81687d68  Lua yesnoView_Sys() / FUN_81118bf0      -> pause menu / system confirmations
+ * Fields (byte offsets): +0x0c scene built, +0x0d popup shown, +0x0f locked, +0x1ec result (0 pending, 1 yes, -1 no),
+ * +0xe8 "yes chosen" flag consumed by the window's update (FUN_813cdb40: +0xe8 -> result 1; +0xe9 -> result -1, which the game's own
+ * cancel button sets). Writing +0xe8 = 1 is exactly what the Yes tap produces. Cross is masked while a popup is open so it does not
+ * also act in the world. Env GR_CROSS_YES=0 disables. */
+static int yn_open(const GuestCtx *c, uint32_t base) {
+    return rt_r8(c, base + 0xc) && rt_r8(c, base + 0xd) && !rt_r8(c, base + 0xf) && rt_r32(c, base + 0x1ec) == 0;
+}
+static uint32_t yn_cross_filter(GuestCtx *c, uint32_t b) {
+    static const uint32_t inst[2] = { 0x81687b78u, 0x81687d68u };
+    static int en = -1, armed[2], pending[2];
+    if (en < 0) { const char *e = getenv("GR_CROSS_YES"); en = !(e && *e == '0'); }
+    if (!en) return b;
+    for (int i = 0; i < 2; i++) {
+        if (yn_open(c, inst[i])) {
+            if (b & PLAT_BTN_CROSS) {
+                if (armed[i]) { rt_w8(c, inst[i] + 0xe8, 1); pending[i] = 1; armed[i] = 0; MLOGI_INPUT("Cross -> Yes on popup instance %d", i); }
+                b &= ~PLAT_BTN_CROSS;
+            } else armed[i] = 1;   /* a fresh press is needed (Cross held while the popup opened does not answer it) */
+        } else {
+            armed[i] = 0;
+            if (pending[i]) { rt_w8(c, inst[i] + 0xe8, 0); pending[i] = 0; }
+        }
+    }
+    return b;
+}
+
 static void put_ctrl(GuestCtx *c, uint32_t addr, const PlatInput *in, int negative) {
     uint64_t ts = now_us(); if (ts <= g_ctrl_ts) ts = g_ctrl_ts + 1; g_ctrl_ts = ts;
-    uint32_t b = in->buttons;
+    uint32_t b = yn_cross_filter(c, in->buttons);
+    /* camera reset: the Vita game resets the camera on D-pad down; the PS4 version uses R3 (L3+R3 stays the gyro recenter chord) */
+    if ((b & PLAT_BTN_R3) && !(b & PLAT_BTN_L3)) b |= PLAT_BTN_DOWN;
     uint8_t lx = in->lx, ly = in->ly, rx = in->rx, ry = in->ry;
     uint8_t lt = (b & PLAT_BTN_L2) ? 255 : 0, rt = (b & PLAT_BTN_R2) ? 255 : 0;
     if (g_ctrl_mode == 0) { lx = ly = rx = ry = 128; }   /* digital only */
@@ -264,7 +305,10 @@ static int build_touches(int port, const PlatInput *in, int *ids, int *xs, int *
             slot = k; tt[k].plat_id = cur[i].id; tt[k].vita_id = g_tp[port].next_id; g_tp[port].next_id = (g_tp[port].next_id + 1) & 0x7f; break; }
         if (slot < 0) continue;
         tt[slot].alive |= 1;
-        float fx = cur[i].x < 0 ? 0 : cur[i].x > 1 ? 1 : cur[i].x, fy = cur[i].y < 0 ? 0 : cur[i].y > 1 ? 1 : cur[i].y;
+        float cx = cur[i].x;
+        if (port == 0) { float hf = gxm_hud_fraction ? gxm_hud_fraction() : 1.0f; if (hf < 0.999f) cx = (cx - (1.0f - hf) * 0.5f) / hf; }   /* widescreen: the 16:9 UI is centred on the screen */
+        float cy = cur[i].y; if (port == 0) { float hy = gxm_hud_fraction_y ? gxm_hud_fraction_y() : 1.0f; if (hy < 0.999f) cy = (cy - (1.0f - hy) * 0.5f) / hy; }
+        float fx = cx < 0 ? 0 : cx > 1 ? 1 : cx, fy = cy < 0 ? 0 : cy > 1 ? 1 : cy;
         ids[out] = tt[slot].vita_id; xs[out] = (int)(fx * (PANEL_W - 1));
         ys[out] = port == 0 ? (int)(fy * (PANEL_H - 1)) : 108 + (int)(fy * (889 - 108));
         out++;
@@ -363,7 +407,12 @@ static struct {
     uint64_t last_us, ts_us, last_sensor_ts_us; uint32_t counter;
     double gyro_raw[3], gyro[3], accel_spec[3];   /* latest, screen axes */
     int have_motion, was_have_motion, last_epoch, need_reset;
-} g_m = { 0, 1, 1, 1, 0, 8.0f, {1,0,0,0}, {1,0,0,0}, {0,0,0}, 0, 0, 0, 0, 0, {0,0,0}, {0,0,0}, {0,0,1}, 0, 0, 0, 1 };
+    double roll, roll_prev, roll_rate;    /* injected Gravity Slide roll (rad, CCW about screen normal), previous value, d/dt */
+    double roll_reported;                 /* roll that was baked into the deviceQuat of the last sceMotionGetState */
+    double accel_out[3];
+    uint32_t anchor_seen[4]; int anchor_seen_ok;
+    int slide_prev;
+} g_m = { 0, 1, 1, 1, 0, 8.0f, {1,0,0,0}, {1,0,0,0}, {0,0,0}, 0, 0, 0, 0, 0, {0,0,0}, {0,0,0}, {0,0,1}, 0, 0, 0, 1, 0, 0, 0, 0, {0,0,0}, {0,0,0,0}, 0, 0 };
 
 static void motion_reset_locked(void) {
     double a[3] = { g_m.accel_spec[0], g_m.accel_spec[1], g_m.accel_spec[2] };
@@ -401,6 +450,20 @@ static void motion_update_locked(void) {
     } else {
         memset(g_m.gyro_raw, 0, sizeof g_m.gyro_raw);
         g_m.accel_spec[0] = g_m.accel_spec[1] = 0; g_m.accel_spec[2] = 1;
+    }
+    {   /* Gravity Slide tilt injection: smooth ramp toward -stick * deg (stick right = clockwise roll = steer right), back to 0 when the slide ends */
+        double target = 0.0;
+        if (in.slide_active) {
+            double sx = in.slide_stick; if (sx < -1) sx = -1; else if (sx > 1) sx = 1;
+            target = -sx * (double)g_slide_tilt_deg * (3.14159265358979323846 / 180.0);
+        }
+        if (in.slide_active != g_m.slide_prev) { g_m.slide_prev = in.slide_active; MLOGI_INPUT("slide tilt injection %s (full stick = %.0f deg)", in.slide_active ? "ON" : "OFF", (double)g_slide_tilt_deg); }
+        double tau = in.slide_active ? 0.06 : 0.15;
+        double d = wall_dt > 0 ? wall_dt : 0.0;
+        g_m.roll_prev = g_m.roll;
+        g_m.roll += (target - g_m.roll) * (1.0 - exp(-d / tau));
+        if (!in.slide_active && fabs(g_m.roll) < 1e-4) g_m.roll = 0.0;
+        g_m.roll_rate = d > 0 ? (g_m.roll - g_m.roll_prev) / d : 0.0;
     }
     double an = sqrt(g_m.accel_spec[0]*g_m.accel_spec[0] + g_m.accel_spec[1]*g_m.accel_spec[1] + g_m.accel_spec[2]*g_m.accel_spec[2]);
 
@@ -548,18 +611,51 @@ static void sceMotionGetState_(GuestCtx *c) {
     Quat q = g_m.q;
     if (g_quat_mode == 0) { Quat off = {0, 0, 0, -1}; q = qmul(off, q); }   /* legacy 180-deg Z offset */
     q = qnorm(q);
+    /* Injected Gravity Slide roll: rotate the device about its own z axis (post-multiply) and keep gravity / angular velocity consistent with it */
+    double roll = g_m.roll, cr = cos(roll), sr = sin(roll);
+    if (roll != 0.0) q = qnorm(qmul(q, qexp(0, 0, roll)));
+    /* The game re-anchors (q_anchor = deviceQuat, 0x8168c2b0) on camera-mode changes / right stick. Such an anchor includes the injected roll
+     * of the previous sample, which would make the current tilt "neutral" (steering fights the stick and the roll lingers after the slide).
+     * Remove the roll from a freshly taken anchor: anchor' = anchor * rz(-roll_at_that_sample). */
+    {
+        uint32_t cur[4];
+        for (int i = 0; i < 4; i++) cur[i] = rt_r32(c, 0x8168c2b0u + 4u * i);
+        if (g_m.anchor_seen_ok && memcmp(cur, g_m.anchor_seen, sizeof cur) != 0 && fabs(g_m.roll_reported) > 0.005) {
+            Quat an_ = { rt_u2f(cur[3]), rt_u2f(cur[0]), rt_u2f(cur[1]), rt_u2f(cur[2]) };
+            Quat fixq = qnorm(qmul(an_, qexp(0, 0, -g_m.roll_reported)));
+            cur[0] = rt_f2u((float)fixq.x); cur[1] = rt_f2u((float)fixq.y); cur[2] = rt_f2u((float)fixq.z); cur[3] = rt_f2u((float)fixq.w);
+            for (int i = 0; i < 4; i++) rt_w32(c, 0x8168c2b0u + 4u * i, cur[i]);
+            MLOGI_INPUT("slide tilt: game re-anchored with %.1f deg injected roll -> anchor corrected", g_m.roll_reported * 57.29578);
+        }
+        memcpy(g_m.anchor_seen, cur, sizeof cur); g_m.anchor_seen_ok = 1;
+    }
+    g_m.roll_reported = roll;
+    if (roll != 0.0) {   /* diagnostics (max 2/s): the game's own relative orientation q_rel (0x8168c2d0, {x,y,z,w}); its steering value is sin(roll) on the rotated (0,-1,0) */
+        static uint64_t last_dbg;
+        uint64_t nt = now_us();
+        if (nt - last_dbg > 500000) {
+            last_dbg = nt;
+            MLOGI_INPUT("slide tilt: injected roll %.1f deg, game q_rel (%.3f %.3f %.3f %.3f)", roll * 57.29578,
+                        (double)rt_u2f(rt_r32(c, 0x8168c2d0u)), (double)rt_u2f(rt_r32(c, 0x8168c2d4u)), (double)rt_u2f(rt_r32(c, 0x8168c2d8u)), (double)rt_u2f(rt_r32(c, 0x8168c2dcu)));
+        }
+    }
+    double rate = g_m.roll_rate;
+    {   /* gravity vector in the rolled device frame: v' = rz(-roll) v */
+        double ax = g_m.accel_spec[0], ay = g_m.accel_spec[1];
+        g_m.accel_out[0] = ax * cr + ay * sr; g_m.accel_out[1] = -ax * sr + ay * cr; g_m.accel_out[2] = g_m.accel_spec[2];
+    }
     const double kMaxGyro = 31.4159265358979323846; /* 10*pi rad/s */
     double ac[3] = {
-        clampd(-g_m.accel_spec[0], -7.0, 7.0),
-        clampd(-g_m.accel_spec[1], -7.0, 7.0),
-        clampd(-g_m.accel_spec[2], -7.0, 7.0)
+        clampd(-g_m.accel_out[0], -7.0, 7.0),
+        clampd(-g_m.accel_out[1], -7.0, 7.0),
+        clampd(-g_m.accel_out[2], -7.0, 7.0)
     };
     double w[3] = {
         clampd(g_m.gyro[0] * g_gyro_unit, -kMaxGyro, kMaxGyro),
         clampd(g_m.gyro[1] * g_gyro_unit, -kMaxGyro, kMaxGyro),
-        clampd(g_m.gyro[2] * g_gyro_unit, -kMaxGyro, kMaxGyro)
+        clampd((g_m.gyro[2] + rate) * g_gyro_unit, -kMaxGyro, kMaxGyro)
     };
-    uint64_t ts = g_m.ts_us; float bo[3]; basic_orientation(g_m.accel_spec, bo);
+    uint64_t ts = g_m.ts_us; float bo[3]; basic_orientation(g_m.accel_out, bo);
     pthread_mutex_unlock(&g_lock);
     memset(G2H(a), 0, 248);
     rt_w32(c, a, (uint32_t)ts);

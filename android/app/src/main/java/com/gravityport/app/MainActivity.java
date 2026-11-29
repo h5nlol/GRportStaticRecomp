@@ -63,20 +63,176 @@ public class MainActivity extends NativeActivity {
     private native void nativeRecenterMotion();
     private native boolean nativeShouldShowRecenterButton();
     private native long nativeGetPresentCount();
+    private native void nativeTouchButton(int id, boolean down);
+    private native void nativeTouchStick(int which, float x, float y, boolean active);
+
+    // ---- on-screen touch controls + overlay button visibility (settings: LauncherActivity.P_TOUCH / P_HIDE_OVERLAY) ----
+    private TouchControls touchControls;
+    private android.hardware.input.InputManager.InputDeviceListener padListener;
+
+    /** "auto" (on when no gamepad is connected), "on" or "off". gr_env.txt GR_TOUCH_CONTROLS wins over the saved setting. */
+    private String touchMode() {
+        String m = envString("GR_TOUCH_CONTROLS", null);
+        if (m == null) m = getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).getString(LauncherActivity.P_TOUCH, "auto");
+        m = m.trim().toLowerCase(java.util.Locale.ROOT);
+        if (m.equals("1") || m.equals("on")) return "on";
+        if (m.equals("0") || m.equals("off")) return "off";
+        return "auto";
+    }
+
+    private boolean hideOverlayButtons() {
+        return getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).getBoolean(LauncherActivity.P_HIDE_OVERLAY, false)
+                || envFlag("GR_HIDE_OVERLAY", false);
+    }
+
+    /** value of KEY=... in gr_settings.txt / gr_env.txt (gr_env.txt wins), else def */
+    private String envString(String key, String def) {
+        String v = def;
+        File dir = getExternalFilesDir(null);
+        if (dir == null) return v;
+        for (String fn : new String[] {"gr_settings.txt", "gr_env.txt"}) {
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(dir, fn)))) {
+                String ln;
+                while ((ln = r.readLine()) != null) {
+                    ln = ln.trim();
+                    if (ln.startsWith(key + "=")) v = ln.substring(key.length() + 1).trim();
+                }
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        return v;
+    }
+
+    private void updateTouchControls() {
+        if (isFinishing() || isDestroyed()) return;
+        String mode = touchMode();
+        boolean want = mode.equals("on") || (mode.equals("auto") && !TouchControls.gamepadConnected());
+        if (touchControls == null) {
+            touchControls = new TouchControls(this, new TouchControls.Sink() {
+                @Override public void button(int id, boolean down) {
+                    try { nativeTouchButton(id, down); } catch (UnsatisfiedLinkError ignored) { }
+                }
+                @Override public void stick(int which, float x, float y, boolean active) {
+                    try { nativeTouchStick(which, x, y, active); } catch (UnsatisfiedLinkError ignored) { }
+                }
+            });
+        }
+        if (want) {
+            if (!touchControls.isShown()) touchControls.show();
+        } else {
+            touchControls.hide();
+        }
+        if (padListener == null) {
+            padListener = TouchControls.listen(this, () -> getWindow().getDecorView().post(this::updateTouchControls));
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        extractShaders();   // before the native thread starts
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        applyPerformanceHints();
         applyImmersiveMode();
         registerDisplayRotationListener();
         pushDisplayRotation();
         scheduleOverlayControls();
     }
 
+    /** Copies assets/shaders/* to <files>/shaders when the APK changed (stamp = package lastUpdateTime), so shader updates ship in the APK only. */
+    private void extractShaders() {
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            File out = new File(dir, "shaders");
+            out.mkdirs();
+            String stamp = String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime);
+            File sf = new File(out, ".apkstamp");
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(sf))) {
+                if (stamp.equals(r.readLine())) return;
+            } catch (java.io.IOException ignored) {
+            }
+            String[] names = getAssets().list("shaders");
+            if (names == null || names.length == 0) return;
+            byte[] buf = new byte[65536];
+            for (String n : names) {
+                try (java.io.InputStream in = getAssets().open("shaders/" + n);
+                     java.io.OutputStream os = new java.io.FileOutputStream(new File(out, n))) {
+                    int k;
+                    while ((k = in.read(buf)) > 0) os.write(buf, 0, k);
+                }
+            }
+            try (java.io.InputStream in = getAssets().open("meta/functions.json");
+                 java.io.OutputStream os = new java.io.FileOutputStream(new File(metaDir(dir), "functions.json"))) {
+                int k;
+                while ((k = in.read(buf)) > 0) os.write(buf, 0, k);
+            } catch (java.io.IOException ignored) {   // symbol names are optional (crash reports only)
+            }
+            try (java.io.FileWriter w = new java.io.FileWriter(sf)) {
+                w.write(stamp);
+            }
+        } catch (Exception e) {
+            android.util.Log.e("GravityPort", "shader extract failed: " + e);
+        }
+    }
+
+    private static File metaDir(File dir) {
+        File m = new File(dir, "meta");
+        m.mkdirs();
+        return m;
+    }
+
+    /** true if KEY=1 in gr_settings.txt / gr_env.txt (gr_env.txt wins), else def */
+    private boolean envFlag(String key, boolean def) {
+        boolean v = def;
+        File dir = getExternalFilesDir(null);
+        if (dir == null) {
+            return v;
+        }
+        for (String fn : new String[] {"gr_settings.txt", "gr_env.txt"}) {
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(dir, fn)))) {
+                String ln;
+                while ((ln = r.readLine()) != null) {
+                    ln = ln.trim();
+                    if (ln.startsWith(key + "=")) {
+                        v = !ln.substring(key.length() + 1).trim().equals("0");
+                    }
+                }
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        return v;
+    }
+
+    /** Sustained performance mode (optional: GR_SUSTAINED=1) and Game Mode state (API 33+). */
+    private void applyPerformanceHints() {
+        try {
+            if (envFlag("GR_SUSTAINED", false)) {
+                getWindow().setSustainedPerformanceMode(true);
+            }
+        } catch (Throwable ignored) {
+        }
+        setGameState(true);
+    }
+
+    private void setGameState(boolean playing) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+            if (gm != null) {
+                gm.setGameState(new android.app.GameState(false,
+                        playing ? android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE : android.app.GameState.MODE_NONE));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        setGameState(true);
         applyImmersiveMode();
         pushDisplayRotation();
         scheduleOverlayControls();
@@ -85,12 +241,15 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onPause() {
+        if (touchControls != null) touchControls.hide();
+        setGameState(false);
         fpsHandler.removeCallbacksAndMessages(null);
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        if (touchControls != null) touchControls.hide();
         fpsHandler.removeCallbacksAndMessages(null);
         if (fpsPopup != null) {
             try { fpsPopup.dismiss(); } catch (IllegalArgumentException ignored) { }
@@ -199,6 +358,7 @@ public class MainActivity extends NativeActivity {
     private void scheduleOverlayControls() {
         final View decorView = getWindow().getDecorView();
         decorView.post(this::showOverlayControls);
+        decorView.post(this::updateTouchControls);
     }
 
     private Button makeOverlayButton(int textResId) {
@@ -235,6 +395,9 @@ public class MainActivity extends NativeActivity {
         }
         if (shareOverlayPopup != null && shareOverlayPopup.isShowing()) {
             return;
+        }
+        if (hideOverlayButtons()) {
+            return;   // Share Log / Recenter stay available in the Back-hold menu
         }
 
         // NativeActivity calls getWindow().takeSurface(this), so Views inside DecorView
@@ -412,6 +575,8 @@ public class MainActivity extends NativeActivity {
                 getString(fps ? R.string.menu_fps_off : R.string.menu_fps_on),
                 getString(R.string.recenter_gyro),
                 getString(R.string.share_log),
+                "Touch controls: " + touchMode() + "  (tap to change)",
+                hideOverlayButtons() ? "Show overlay buttons (Share Log / Recenter)" : "Hide overlay buttons (Share Log / Recenter)",
                 getString(R.string.menu_settings),
                 getString(R.string.menu_quit)
         };
@@ -422,14 +587,37 @@ public class MainActivity extends NativeActivity {
                         case 1: setFpsOverlayWanted(!fps); break;
                         case 2: recenterGyro(); break;
                         case 3: shareLogFile(); break;
-                        case 4: openSettings(); break;
-                        case 5: confirmQuit(); break;
+                        case 4: cycleTouchMode(); break;
+                        case 5: toggleHideOverlay(); break;
+                        case 6: openSettings(); break;
+                        case 7: confirmQuit(); break;
                         default: break;
                     }
                 })
                 .setOnDismissListener(d -> applyImmersiveMode())
                 .create();
         menuDialog.show();
+    }
+
+    private void cycleTouchMode() {
+        String m = touchMode();
+        String next = m.equals("auto") ? "on" : (m.equals("on") ? "off" : "auto");
+        getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).edit().putString(LauncherActivity.P_TOUCH, next).apply();
+        updateTouchControls();
+        Toast.makeText(this, "Touch controls: " + next, Toast.LENGTH_SHORT).show();
+    }
+
+    private void toggleHideOverlay() {
+        boolean hide = !hideOverlayButtons();
+        getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).edit().putBoolean(LauncherActivity.P_HIDE_OVERLAY, hide).apply();
+        if (hide) {
+            if (shareOverlayPopup != null) {
+                try { shareOverlayPopup.dismiss(); } catch (IllegalArgumentException ignored) { }
+                shareOverlayPopup = null;
+            }
+        } else {
+            showOverlayControls();
+        }
     }
 
     private void confirmQuit() {

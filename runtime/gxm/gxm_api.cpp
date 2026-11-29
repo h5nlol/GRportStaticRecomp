@@ -16,14 +16,23 @@ static uint32_t s_prog_ids = 1;
 
 static uint32_t new_handle(void *obj, int type) {
     uint32_t g = rt_galloc(32, 16);
+    if (!g) { static int warned; if (!warned++) rt_log(RT_LOG_ERROR, "GXM: runtime guest heap exhausted, cannot allocate a handle (type %d)", type); return 0; }
     memset(H(g), 0, 32); memcpy(H(g), &type, 4);
     std::lock_guard<std::mutex> lk(s_hmu); s_handles[g] = { obj, type }; return g;
 }
+/* Handle lookup runs for every sceGxmSet-or-Draw call (15+ per draw, from DrawThread and the visibility thread): a per-thread direct-mapped cache in front of the locked map
+ * (invalidated by a generation counter that every free_handle bumps; a new handle can only reuse an address after a free) removes the global mutex + hash lookup from the hot path. */
+static std::atomic<uint32_t> s_hgen{1};
+struct HCache { uint32_t g; int type; void *obj; uint32_t gen; };
 template <class T> static T *get_h(uint32_t g, int type) {
+    static thread_local HCache hc[8];
+    HCache &e = hc[(g >> 4) & 7]; const uint32_t gen = s_hgen.load(std::memory_order_acquire);
+    if (e.g == g && e.gen == gen && e.type == type) return (T *)e.obj;
     std::lock_guard<std::mutex> lk(s_hmu);
-    auto it = s_handles.find(g); if (it == s_handles.end() || it->second.type != type) return nullptr; return (T *)it->second.obj;
+    auto it = s_handles.find(g); if (it == s_handles.end() || it->second.type != type) return nullptr;
+    e = { g, type, it->second.obj, gen }; return (T *)it->second.obj;
 }
-static void free_handle(uint32_t g) { std::lock_guard<std::mutex> lk(s_hmu); s_handles.erase(g); }
+static void free_handle(uint32_t g) { std::lock_guard<std::mutex> lk(s_hmu); s_handles.erase(g); s_hgen.fetch_add(1, std::memory_order_release); }
 
 #define CTXARG(i) get_h<Ctx>(ARG(i), HT_CTX)
 #define NEED_INIT() do { if (!G.initialized) { RET(GXM_ERR_UNINITIALIZED); return; } } while (0)
@@ -176,7 +185,7 @@ static void x_sceGxmSetVertexUniformBuffer(GuestCtx *c) { Ctx *cx = CTXARG(0); i
 static void x_sceGxmSetFragmentUniformBuffer(GuestCtx *c) { Ctx *cx = CTXARG(0); if (!cx || ARG(1) >= GXM_DEFAULT_UB) { RET(GXM_ERR_INVALID_VALUE); return; } cx->ub[1][ARG(1)] = ARG(2); RET(0); }
 static int set_tex(GuestCtx *c, bool vertex) {
     Ctx *cx = CTXARG(0); if (!cx || ARG(1) >= GXM_MAX_TEX) return GXM_ERR_INVALID_VALUE;
-    uint32_t t = ARG(2);
+    uint32_t t = ARG(2); cx->tex_gen++;
     if (!t) { (vertex ? cx->vtex_set : cx->ftex_set)[ARG(1)] = false; return 0; }
     memcpy((vertex ? cx->vtex : cx->ftex)[ARG(1)], H(t), 16); (vertex ? cx->vtex_set : cx->ftex_set)[ARG(1)] = true; return 0;
 }
@@ -244,7 +253,8 @@ static void x_sceGxmSetUniformDataF(GuestCtx *c) {
     const float *sf = (const float *)H(src);
     int type = pa->type();
     int csz = (type == GXM_PT_F32 || type == GXM_PT_U32 || type == GXM_PT_S32) ? 4 : (type == GXM_PT_F16 || type == GXM_PT_U16 || type == GXM_PT_S16) ? 2 : (type == GXM_PT_U8 || type == GXM_PT_S8) ? 1 : 4;
-    std::vector<uint8_t> conv((size_t)ccount * 4 + 16);
+    uint8_t conv_stack[1056]; std::vector<uint8_t> conv_heap;   /* no heap allocation for the usual small uniform updates */
+    const size_t conv_n = (size_t)ccount * 4 + 16; uint8_t *conv = conv_n <= sizeof conv_stack ? conv_stack : (conv_heap.resize(conv_n), conv_heap.data());
     auto put = [&](uint32_t i, float v) {   /* convert float input to the parameter's native type */
         switch (type) {
         case GXM_PT_F32: memcpy(&conv[(size_t)i * 4], &v, 4); break;
@@ -258,7 +268,7 @@ static void x_sceGxmSetUniformDataF(GuestCtx *c) {
         default: memcpy(&conv[(size_t)i * 4], &v, 4); break;
         }
     };
-    for (uint32_t i = 0; i < ccount; i++) put(i, sf[i]);
+    if (type == GXM_PT_F32) memcpy(conv, sf, (size_t)ccount * 4); else for (uint32_t i = 0; i < ccount; i++) put(i, sf[i]);
     uint8_t *dst = H(ub) + (uint64_t)pa->resource_index * 4;
     int comps = pa->comps() ? pa->comps() : 1;
     if (pa->array_size <= 1 || comps == 1) {
@@ -270,12 +280,12 @@ static void x_sceGxmSetUniformDataF(GuestCtx *c) {
                     case GXM_PT_U8: w = (uint8_t)sf[i]; break; case GXM_PT_S8: w = (uint32_t)(int32_t)(int8_t)sf[i]; break; case GXM_PT_U32: w = (uint32_t)sf[i]; break; case GXM_PT_S32: w = (uint32_t)(int32_t)sf[i]; break; default: memcpy(&w, &sf[i], 4); }
                 memcpy(dst + (uint64_t)(coff + i) * 4, &w, 4);
             }
-        } else memcpy(dst + (uint64_t)coff * csz, conv.data(), (size_t)ccount * csz);
+        } else memcpy(dst + (uint64_t)coff * csz, conv, (size_t)ccount * csz);
     } else {
         uint32_t esize = comps * csz, pad = 0; bool isf = (type == GXM_PT_F32 || type == GXM_PT_F16);
         if (isf) { if (esize & 7) pad = 8 - (esize & 7); } else if (esize & 3) pad = 4 - (esize & 3);
         uint32_t vec0 = coff / comps, in0 = coff % comps; uint8_t *d = dst + (uint64_t)vec0 * (esize + pad) + in0 * csz;
-        uint32_t left = ccount, remain = comps - in0; const uint8_t *s = conv.data();
+        uint32_t left = ccount, remain = comps - in0; const uint8_t *s = conv;
         while (left > 0) {
             uint32_t n = std::min(left, remain); memcpy(d, s, (size_t)n * csz);
             d += (size_t)n * csz + pad; s += (size_t)n * csz; left -= n; remain = comps;
@@ -335,18 +345,32 @@ static void x_sceGxmShaderPatcherCreateVertexProgram(GuestCtx *c) {
     VertexProgram *vp = new VertexProgram(); vp->prog = pr; vp->id = s_prog_ids++;
     uint32_t na = ARG(3), ns = ARG(5);
     vk_build_vertex_input(*vp, ARG(2) ? H(ARG(2)) : nullptr, ARG(2) ? na : 0, ARG(4) ? H(ARG(4)) : nullptr, ARG(4) ? ns : 0);
-    W32(c, out, new_handle(vp, HT_VP)); RET(0);
+    uint32_t hv = new_handle(vp, HT_VP); if (!hv) { delete vp; RET(GXM_ERR_OUT_OF_MEMORY); return; }
+    W32(c, out, hv); RET(0);
 }
+/* The game calls CreateFragmentProgram for (nearly) every draw; the real SDK returns the same refcounted object for identical parameters.
+ * A new handle (32 bytes of the 16 MB runtime guest heap) per call exhausted that heap after ~3 minutes, the next rt_galloc returned 0
+ * and the memset at guest address 0 crashed (S25+ crash report). Dedupe by (program, output format, msaa, blend word). */
+struct FpKey { uint32_t prog, fmt, msaa, blend; bool operator==(const FpKey &o) const { return prog == o.prog && fmt == o.fmt && msaa == o.msaa && blend == o.blend; } };
+struct FpKeyHash { size_t operator()(const FpKey &k) const { uint64_t h = k.prog * 0x9E3779B97F4A7C15ull; h ^= (k.fmt + 0x7F4A7C15u) * 0xC2B2AE3D27D4EB4Full; h ^= ((uint64_t)k.msaa << 32 | k.blend) * 0x165667B19E3779F9ull; return (size_t)(h ^ (h >> 29)); } };
+static std::unordered_map<FpKey, uint32_t, FpKeyHash> s_fp_cache;
 static void x_sceGxmShaderPatcherCreateFragmentProgram(GuestCtx *c) {
     Program *pr = get_h<Program>(ARG(1), HT_PROGRAM); uint32_t out = ARG(6);
     if (!pr || !out) { RET(GXM_ERR_INVALID_POINTER); return; }
+    FpKey key = { ARG(1), ARG(2), ARG(3) | (ARG(4) ? 0x80000000u : 0u), ARG(4) ? R32(c, ARG(4)) : 0u };
+    {   std::lock_guard<std::mutex> lk(s_hmu);
+        auto it = s_fp_cache.find(key);
+        if (it != s_fp_cache.end() && s_handles.count(it->second)) { W32(c, out, it->second); RET(0); return; } }
     FragmentProgram *fp = new FragmentProgram(); fp->prog = pr; fp->id = s_prog_ids++; fp->out_fmt = ARG(2); fp->msaa = ARG(3);
     if (ARG(4)) {
         uint32_t b = R32(c, ARG(4)); fp->blend.valid = true;
         fp->blend.color_mask = b & 0xFF; fp->blend.color_func = (b >> 8) & 15; fp->blend.alpha_func = (b >> 12) & 15; fp->blend.color_src = (b >> 16) & 15; fp->blend.color_dst = (b >> 20) & 15;
         fp->blend.alpha_src = (b >> 24) & 15; fp->blend.alpha_dst = (b >> 28) & 15;
     }
-    W32(c, out, new_handle(fp, HT_FP)); RET(0);
+    uint32_t hnd = new_handle(fp, HT_FP);
+    if (!hnd) { delete fp; RET(GXM_ERR_OUT_OF_MEMORY); return; }
+    { std::lock_guard<std::mutex> lk(s_hmu); s_fp_cache[key] = hnd; }
+    W32(c, out, hnd); RET(0);
 }
 
 /* ================================================================================================ */

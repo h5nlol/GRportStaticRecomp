@@ -978,23 +978,50 @@ G_INLINE uint32_t fp32_res(double r, int fz) {
     if (fz && r != 0.0 && fabs(r) < 1.1754943508222875e-38) return u & 0x80000000u;
     return u;
 }
-G_INLINE uint32_t fp32_add(uint32_t a, uint32_t b, int fz, int dn) {
+/* ---- fp32 native-float fast path ----
+ * binary32 +,-,*,/ computed in double and rounded (the *_slow versions below) is bit-identical to the native
+ * float operation for finite inputs, EXCEPT (a) NaN results (host gives -qNaN, ARM gives default NaN), (b) tiny
+ * results (FZ flushes before rounding, so a product that rounds up to FLT_MIN must flush), (c) denormal inputs under
+ * FZ.  The fast path therefore only handles normal/zero finite inputs and results that are zero or have biased
+ * exponent >= 2; everything else (rare) goes through the exact slow path.  Rounding mode is always RN for
+ * arithmetic (FPSCR.RMode only affects vcvtr).  Host MXCSR/FPCR must be default (no FTZ/DAZ): the runtime never sets them. */
+G_INLINE int fp32_fin(uint32_t x) { return ((x << 1) - 0x01000000u) < 0xfe000000u || !(x << 1); }   /* normal or +-0 */
+G_INLINE int fp32_nrm(uint32_t x) { return ((x << 1) - 0x01000000u) < 0xfe000000u; }                /* normal */
+G_INLINE int fp32_tiny(uint32_t u) { return ((u & 0x7fffffffu) - 1u) < 0x00ffffffu; }              /* denormal or exp==1 */
+G_INLINE uint32_t fp32_add_slow(uint32_t a, uint32_t b, int fz, int dn) {
     if (fp32_isnan(a) || fp32_isnan(b)) return fp32_nan2(a, b, dn);
     return fp32_res((double)fp_f(fp32_in(a, fz)) + (double)fp_f(fp32_in(b, fz)), fz);
 }
-G_INLINE uint32_t fp32_sub(uint32_t a, uint32_t b, int fz, int dn) {
+G_INLINE uint32_t fp32_sub_slow(uint32_t a, uint32_t b, int fz, int dn) {
     if (fp32_isnan(a) || fp32_isnan(b)) return fp32_nan2(a, b, dn);
     return fp32_res((double)fp_f(fp32_in(a, fz)) - (double)fp_f(fp32_in(b, fz)), fz);
 }
-G_INLINE uint32_t fp32_mul(uint32_t a, uint32_t b, int fz, int dn) {
+G_INLINE uint32_t fp32_mul_slow(uint32_t a, uint32_t b, int fz, int dn) {
     if (fp32_isnan(a) || fp32_isnan(b)) return fp32_nan2(a, b, dn);
     return fp32_res((double)fp_f(fp32_in(a, fz)) * (double)fp_f(fp32_in(b, fz)), fz);
 }
-G_INLINE uint32_t fp32_div(uint32_t a, uint32_t b, int fz, int dn) {
+G_INLINE uint32_t fp32_div_slow(uint32_t a, uint32_t b, int fz, int dn) {
     if (fp32_isnan(a) || fp32_isnan(b)) return fp32_nan2(a, b, dn);
     return fp32_res((double)fp_f(fp32_in(a, fz)) / (double)fp_f(fp32_in(b, fz)), fz);
 }
+G_INLINE uint32_t fp32_add(uint32_t a, uint32_t b, int fz, int dn) {
+    if (G_LIKELY(fp32_fin(a) && fp32_fin(b))) { uint32_t u = fp_u(fp_f(a) + fp_f(b)); if (G_LIKELY(!fp32_tiny(u))) return u; }
+    return fp32_add_slow(a, b, fz, dn);
+}
+G_INLINE uint32_t fp32_sub(uint32_t a, uint32_t b, int fz, int dn) {
+    if (G_LIKELY(fp32_fin(a) && fp32_fin(b))) { uint32_t u = fp_u(fp_f(a) - fp_f(b)); if (G_LIKELY(!fp32_tiny(u))) return u; }
+    return fp32_sub_slow(a, b, fz, dn);
+}
+G_INLINE uint32_t fp32_mul(uint32_t a, uint32_t b, int fz, int dn) {
+    if (G_LIKELY(fp32_fin(a) && fp32_fin(b))) { uint32_t u = fp_u(fp_f(a) * fp_f(b)); if (G_LIKELY(!fp32_tiny(u))) return u; }
+    return fp32_mul_slow(a, b, fz, dn);
+}
+G_INLINE uint32_t fp32_div(uint32_t a, uint32_t b, int fz, int dn) {
+    if (G_LIKELY(fp32_fin(a) && fp32_nrm(b))) { uint32_t u = fp_u(fp_f(a) / fp_f(b)); if (G_LIKELY(!fp32_tiny(u))) return u; }
+    return fp32_div_slow(a, b, fz, dn);
+}
 G_INLINE uint32_t fp32_sqrt(uint32_t a, int fz, int dn) {
+    if (G_LIKELY(fp32_nrm(a) && !(a >> 31))) return fp_u(sqrtf(fp_f(a)));   /* positive normal: correctly rounded, never tiny */
     if (fp32_isnan(a)) return fp32_nan1(a, dn);
     a = fp32_in(a, fz);
     if (a == 0x80000000u) return a;

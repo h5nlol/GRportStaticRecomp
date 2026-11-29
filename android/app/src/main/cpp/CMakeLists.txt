@@ -34,6 +34,7 @@ add_library(gravityport SHARED
     platform_android.cpp
     gr_log.c
     gr_crash.c
+    gr_perfhint.cpp
 )
 target_include_directories(gravityport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
     "${GR_PORT_ROOT}/runtime")
@@ -48,3 +49,6 @@ target_link_libraries(gravityport PRIVATE
     -Wl,--whole-archive rt_core rt_gxm rt_media rt_input -Wl,--no-whole-archive
     grgen
     android log aaudio dl m)
+
+# ---- game importer (separate small lib for the launcher process) ----
+add_subdirectory(import)

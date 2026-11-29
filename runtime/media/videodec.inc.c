@@ -100,11 +100,12 @@ static int vd_emit(GuestCtx *c, VDec *d, uint32_t arr, const H264Frame *f) {
 static void vd_Decode(GuestCtx *c) {
     uint32_t ctrl = ARG(0), au = ARG(1), arr = ARG(2);
     if (!ctrl || !au || !arr) { RET(0x80620009); return; }
-    VDec *d = vd_get(GR32(c, ctrl));
-    if (!d) { RET(0x80620002); return; }
     uint64_t pts = ((uint64_t)GR32(c, au) << 32) | GR32(c, au + 4);
     uint32_t es = GR32(c, au + 0x10), sz = GR32(c, au + 0x14);
+    /* look the decoder up under the lock: DeleteDecoder (movie skipped with START) runs on another thread */
     pthread_mutex_lock(&g_vd_lock);
+    VDec *d = vd_get(GR32(c, ctrl));
+    if (!d) { pthread_mutex_unlock(&g_vd_lock); RET(0x80620002); return; }
     if (es && sz) {
         vd_pend_add(d, pts);
         int st = h264_decode(d->h264, (const uint8_t *)G2H(es), (int)sz);
@@ -118,9 +119,9 @@ static void vd_Decode(GuestCtx *c) {
 static void vd_DecodeStop(GuestCtx *c) {
     uint32_t ctrl = ARG(0), arr = ARG(1);
     if (!ctrl || !arr) { RET(0x80620009); return; }
-    VDec *d = vd_get(GR32(c, ctrl));
-    if (!d) { RET(0x80620002); return; }
     pthread_mutex_lock(&g_vd_lock);
+    VDec *d = vd_get(GR32(c, ctrl));
+    if (!d) { pthread_mutex_unlock(&g_vd_lock); RET(0x80620002); return; }
     GW32(c, arr, 0);
     int had = h264_pending(d->h264);
     if (had == 0) had = h264_flush(d->h264);
@@ -130,9 +131,9 @@ static void vd_DecodeStop(GuestCtx *c) {
     RET(0);
 }
 static void vd_DecodeFlush(GuestCtx *c) {
-    VDec *d = vd_get(GR32(c, ARG(0)));
-    if (!d) { RET(0x80620002); return; }
     pthread_mutex_lock(&g_vd_lock);
+    VDec *d = vd_get(GR32(c, ARG(0)));
+    if (!d) { pthread_mutex_unlock(&g_vd_lock); RET(0x80620002); return; }
     h264_flush(d->h264); { H264Frame f; while (h264_pop(d->h264, &f)) {} }
     d->npend = 0; h264_reset(d->h264);
     pthread_mutex_unlock(&g_vd_lock);
