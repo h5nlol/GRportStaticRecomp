@@ -1,65 +1,147 @@
-# Gravity Rush - native static-recompilation port
+<p align="center">
+  <img src="docs/banner.webp" alt="Gravity Rush" width="100%">
+</p>
 
-A native port of the PlayStation Vita game *Gravity Rush* (PCSA00011) for Windows and Android (arm64).
-There is **no emulator** in the shipped program: the game's ARMv7 code is statically recompiled to C
-(`recomp/`), compiled natively, and linked against a from-scratch runtime (`runtime/`) that reimplements the
-Vita system APIs the game imports (kernel, file I/O, SceGxm -> Vulkan, audio, video, input, motion).
-Game shaders are translated offline from GXP (SGX543 USSE) to SPIR-V (`shadertool/`).
+<p align="center">
+  <b>The PS Vita classic, running natively on Android phones and Windows PCs: no emulator.</b><br>
+  60 fps · experimental 120 fps · widescreen · higher resolution · gyro · gamepad &amp; touch
+</p>
+
+<p align="center">
+  <img alt="status" src="https://img.shields.io/badge/status-work%20in%20progress-orange">
+  <img alt="platforms" src="https://img.shields.io/badge/platforms-Android%20arm64%20%7C%20Windows-blue">
+  <img alt="license" src="https://img.shields.io/badge/license-GPL--2.0--or--later-green">
+</p>
+
+---
+
+## What is this?
+
+*Gravity Rush* (2012) is a PlayStation Vita game where you play Kat, who can shift gravity and fall in any direction.
+This project makes that game run **directly on modern devices**, the way a game made for them would.
+
+Normally, playing a Vita game on a phone means an **emulator**: a program that pretends to be a Vita and
+translates the game's instructions while it runs. That costs a lot of performance.
+
+This project does the translation **once, ahead of time**. The game's original machine code is converted into
+regular C code, then compiled for your phone or PC like any other app. Around it sits a new layer written from
+scratch that does the jobs the Vita's own system used to do: graphics, sound, controls, saving and loading.
+
+The result is a normal Android app (or Windows program) that runs the original game's logic at full speed,
+with improvements the Vita couldn't do.
+
+## What you get
+
+| | Original PS Vita | This port |
+| :-- | :-- | :-- |
+| Frame rate | 30 fps | **60 fps**, experimental **120 fps** |
+| Screen | 960×544, 16:9 | Higher resolution, **widescreen** for modern phones (HUD placed at the edges) |
+| Controls | Vita buttons, touch, gyro | Bluetooth/USB **gamepads**, on-screen **touch controls**, phone **gyro** |
+| Graphics | Vita GPU | **Vulkan** (tested on Adreno 830 / Samsung Galaxy S25+, and NVIDIA on PC) |
+| Saves | Vita memory card | In-app save slots, **import/export** saves, import from a real Vita or Vita3K |
 
 ## Status
 
-* Boots and is playable into the first chapter on desktop (Windows) and on a Samsung Galaxy S25+ (Android, Vulkan).
-* 60 fps (binary patches to the game's frame timing, `tools/patches60.py`), resolution scaling, gamepad and touch input,
-  gyro via Android sensors.
-* Work in progress: later chapters are untested, expect bugs. See `meta/*_status.md` for per-subsystem notes.
+Work in progress. Tested so far:
 
-## Legal notice - you must bring your own game
+- ✅ Boots and plays through the early chapters on an S25+ and on Windows
+- ✅ Steady 60 fps on the phone; 120 fps mode works
+- ✅ Combat, projectiles and Kat's moves at the right speed at 60/120 fps
+- ✅ Widescreen HUD, markers, comic-style cutscenes
+- ✅ Launcher with settings, save slots, in-game menu
+- 🔧 Being fixed: some see-through effects on Adreno GPUs, pop-in, stick feel at 120 fps
+- ❔ Later chapters are untested: expect bugs
 
-This repository contains **no game assets, no game code, no shaders, no encryption keys and no Sony material**.
-To use it you must own *Gravity Rush* (PCSA00011) and supply your own legally dumped and **decrypted** copy
-(`eboot.bin.elf`, the decrypted app directory with `Gravite.psarc`, etc.). Everything derived from the game
-(generated C in `gen*/`, translated shaders, function tables) is produced locally from your copy by the tools here and is
-git-ignored. This project is not affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment.
-"PlayStation" and "PS Vita" are trademarks of their owners. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+Detailed per-area notes live in `meta/*_status.md`.
 
-## Pipeline (from your own dump).
+## ⚠️ You must bring your own game
+
+This repository contains **no game files, no game code, no shaders and no keys**, and no
+pre-built APK is provided, since a built app contains code converted from the game.
+
+To use it you need your **own legally obtained copy** of *Gravity Rush* (PCSA00011). Everything made from
+the game (the converted code, translated shaders, function tables) is produced on your machine from your copy by
+the tools here, and is never committed.
+
+This is a fan project. It is not affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment.
+"PlayStation", "PS Vita" and "Gravity Rush" are trademarks of their owners. The banner is official promotional
+artwork © Sony Interactive Entertainment, shown for identification only.
+
+---
+
+## How it works (for the curious)
+
+```
+ your game copy                    this repo                                result
+ ──────────────                    ─────────                                ──────
+ eboot.bin (ARMv7)  ──►  recomp/      ARMv7 → C (once, offline)   ──┐
+ GXP shaders        ──►  shadertool/  SGX543 USSE → SPIR-V          ├──►  Android APK / grport.exe
+                         runtime/     Vita system APIs, rewritten  ──┘
+                         android/, desktop/   platform hosts
+```
+
+- **Static recompiler** (`recomp/`): disassembles the game's ARMv7/Thumb-2 code and emits C for every function,
+  with jump tables resolved and the guest CPU state in a `GuestCtx`. Calls into the Vita OS become calls into the runtime.
+- **Runtime** (`runtime/`): a from-scratch reimplementation of the Vita APIs the game imports:
+  - `core`: kernel, threads, sync, memory, file I/O, savedata
+  - `gxm`: the Vita's SceGxm graphics API, implemented on **Vulkan**
+  - `media`: audio out, AAC/video decoding
+  - `input`: buttons, sticks, touch, motion
+- **Shader translator** (`shadertool/`): converts the game's GPU shaders (GXP, SGX543 USSE) to SPIR-V offline.
+- **Frame-rate patches** (`tools/patches60.py`): the game's logic runs on a fixed 30 fps step. These verified binary
+  patches change the step and rescale per-frame constants (movement, camera, projectiles, combos) so the game plays
+  at the same speed at 60 and 120 fps.
+- **Hosts**: `android/` (Java launcher + NDK native code, AAudio, gamepad/touch/gyro, PKG import and
+  decryption of *your own* game package) and `desktop/` (SDL2, Windows).
+
+## Building
+
+### 1. Generate the game-derived parts (from your own dump)
 
 1. Analyse `eboot.bin.elf` (Ghidra scripts in `meta/scripts/`, `tools/imports.py`) to produce `meta/functions.json`,
-   `meta/jumptables.json`, `meta/imports*.json` (git-ignored, game-derived). NID tables: `meta/db.yml`, `runtime/core/nid_*`.
-2. `python recomp/main.py` (needs Python 3.11 + capstone; set `GR_ELF` where scripts ask for the ELF path) -> `gen/*.c`.
-3. `python shadertool/scan.py <Gravite.psarc> <eboot.bin.elf>` then `python shadertool/build_all.py` -> SPIR-V
+   `meta/jumptables.json`, `meta/imports*.json` (git-ignored). NID tables: `meta/db.yml`, `runtime/core/nid_*`.
+2. `python recomp/main.py` (Python 3.11 + capstone; set `GR_ELF` to your ELF path) → `gen/*.c` (30 fps).
+   For 60/120 fps: `python tools/patches60.py`, then
+   `python recomp/main.py --patches meta/patches_60fps.json --stage 2 --out gen60s2` (or `patches_120fps.json` → `gen120`).
+3. `python shadertool/scan.py <Gravite.psarc> <eboot.bin.elf>` then `python shadertool/build_all.py` → SPIR-V
    (needs glslang in `third_party/glslang`).
-4. Build the runtime + host (below).
 
-## Build - desktop (Windows)
+### 2. Desktop (Windows)
 
-Requirements: CMake >= 3.20, Ninja, a MinGW-w64 GCC (UCRT, e.g. WinLibs), Vulkan SDK/headers, SDL2 development files
-(`third_party/SDL2-*`), volk, Vulkan-Headers (placed under `third_party/`). Fetch the AAC decoder with
-`powershell -ExecutionPolicy Bypass -File tools/fetch_aac.ps1` (downloads FAAD2 into `third_party/faad2`).
+Requirements: CMake ≥ 3.20, Ninja, MinGW-w64 GCC (UCRT, e.g. WinLibs), Vulkan SDK/headers, SDL2 development files
+(`third_party/SDL2-*`), volk and Vulkan-Headers under `third_party/`. Fetch the AAC decoder with
+`powershell -ExecutionPolicy Bypass -File tools/fetch_aac.ps1`.
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build          # use -DGR_MAX_JOBS / -DGR_MAX_GEN_JOBS if the generated code exhausts RAM
+cmake --build build          # -DGR_MAX_JOBS / -DGR_MAX_GEN_JOBS if the generated code exhausts RAM
 ```
 
-Run `grport.exe` with `GR_APP_ROOT` pointing at your `ux0/app/PCSA00011` folder (see `meta/android_build.md` for the knobs).
+Run `grport.exe` with `GR_APP_ROOT` pointing at your `ux0/app/PCSA00011` folder.
 
-## Build - Android
+### 3. Android
 
-Requirements: Android SDK + NDK 27.0.12077973, CMake 3.31, JDK 21. Then:
+Requirements: Android SDK + NDK 27.0.12077973, CMake 3.31, JDK 21.
 
 ```
 ./build_android.ps1            # or: cd android && ./gradlew assembleDebug -Pabis=arm64-v8a
 ```
 
-Install the APK and push your game data and decrypted ELF with `adb` as described in `meta/android_build.md`.
-Android binaries are distributed under GPLv3 terms (Apache-2.0 NDK/AndroidX components).
+Install the APK, then import your game from the launcher (or push your data with `adb`, see `meta/android_build.md`,
+which also lists the settings and debug switches).
 
-## Layout
+## Repository layout
 
-`recomp/` recompiler - `runtime/` native runtime (`core`, `gxm`, `media`, `input`) - `shadertool/` GXP->SPIR-V -
-`desktop/` Windows host - `android/` Android app - `tools/`, `meta/` analysis tooling and notes.
+| Folder | What's inside |
+| :-- | :-- |
+| `recomp/` | ARMv7 → C static recompiler |
+| `runtime/` | Vita API reimplementation (`core`, `gxm`, `media`, `input`) |
+| `shadertool/` | GXP → SPIR-V shader translator |
+| `android/` | Android app (launcher, native host) |
+| `desktop/` | Windows host (SDL2) |
+| `tools/`, `meta/` | Analysis tooling, frame-rate patches, status notes |
 
-## Licence
+## License
 
-GPL-2.0-or-later (`LICENSE`). Third-party components: `THIRD_PARTY_NOTICES.md`.
+GPL-2.0-or-later (`LICENSE`). Android binaries are distributed under GPLv3 terms (Apache-2.0 NDK/AndroidX components).
+Third-party components: `THIRD_PARTY_NOTICES.md`.
