@@ -235,6 +235,7 @@ static Mp4H *mp4_lock(uint32_t handle) {
     return h;
 }
 
+volatile int rt_mp4_live;   /* fb19: number of open MP4 handles (runtime/input boot-skip waits for the subtitle movie to end) */
 static void mp4_OpenFile(GuestCtx *c) {
     const char *path = G2HS(ARG(0));
     MLOGI("sceMp4OpenFile(%s) alloc=%08x io=%08x buf=%08x size=%x a5=%x mode=%d", path ? path : "(null)", ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), (int)ARG(6));
@@ -258,7 +259,7 @@ static void mp4_OpenFile(GuestCtx *c) {
         for (int i = 0; i < h->ntrk; i++) mp4_free_trk(&h->trk[i]);
         mfile_close(f); h->f = NULL; h->opening = 0; pthread_mutex_unlock(&h->lock); RET(0); return;
     }
-    h->used = 1; h->opening = 0;
+    h->used = 1; h->opening = 0; rt_mp4_live++;
     pthread_mutex_unlock(&h->lock);
     for (int i = 0; i < h->ntrk; i++) { Mp4Trk *t = &h->trk[i];
         MLOGI("  stream %d: %s codec %d %ux%u ch %u rate %u samples %u ts %u edit %lld", i, t->kind ? "audio" : "video", t->codec, t->width, t->height, t->ch, t->rate, t->n, t->timescale, (long long)t->media_time); }
@@ -374,7 +375,7 @@ static void mp4_Close(GuestCtx *c) {
     Mp4H *h = mp4_lock(ARG(0)); if (!h) { RET(0x80460001); return; }
     for (int i = 0; i < h->ntrk; i++) mp4_free_trk(&h->trk[i]);
     mfile_close(h->f); h->f = NULL; free(h->cur); h->cur = NULL; h->cur_size = h->cur_cap = 0;
-    h->ntrk = 0; h->pending = 0; h->used = 0;
+    h->ntrk = 0; h->pending = 0; h->used = 0; rt_mp4_live--;
     pthread_mutex_unlock(&h->lock);
     RET(0);
 }

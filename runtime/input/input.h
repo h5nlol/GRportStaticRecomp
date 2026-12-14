@@ -11,6 +11,8 @@ extern "C" {
  * front-panel touch that *starts* inside is turned into a rear-panel touch (and hidden from the front panel).
  * Position inside the rectangle is mapped to the full rear panel. Max 4 regions. Default: none.
  * Env GR_REAR_REGIONS="x0,y0,x1,y1;x0,y0,x1,y1" (read once at first use). */
+/* 1 while Kat is in the float / gravity-aim state (PlayerActionFloat is being updated; 200 ms hold-off). Thread safe. */
+int input_player_floating(void);
 void inp_set_rear_regions(const float (*rects)[4], int count);
 
 #define GR_INPUT_HAS_MOTION_EXT 1

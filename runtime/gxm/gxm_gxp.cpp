@@ -132,6 +132,13 @@ Program *gxp_register(uint32_t guest_addr) {
             }
         } else if (pr->fragment) pr->fb_fetch = (h->program_flags & (1u << 7)) != 0;   /* FRAGCOLOR_USED */
     }
+    if (pr->module && pr->fragment && pr->fb_fetch) {   /* round 12: dual-source-blend variant of a programmable-blending shader */
+        std::vector<uint8_t> ds;
+        /* round 13: .dsb.spv = NaN-safe variant (min/max ignore NaN, X/Y sanitised); GXM_FBF_DSB_SAFE=0 loads the exact round-12 variant .dsb0.spv (falls back to .dsb.spv if missing) */
+        static const bool safe = [] { const bool s = !getenv("GXM_FBF_DSB_SAFE") || atoi(getenv("GXM_FBF_DSB_SAFE")) != 0; GXM_LOGI("fb-fetch dual-source variants: %s (GXM_FBF_DSB_SAFE=0 = round-12 .dsb0.spv)", s ? "NaN-safe (round 13)" : "round 12"); return s; }();
+        if (!safe && read_file(std::string(vk_shader_dir()) + "/" + name + ".dsb0.spv", ds) && ds.size() >= 20 && (ds.size() & 3) == 0) pr->dsb_module = vk_create_shader((const uint32_t *)ds.data(), ds.size());
+        else if (read_file(std::string(vk_shader_dir()) + "/" + name + ".dsb.spv", ds) && ds.size() >= 20 && (ds.size() & 3) == 0) pr->dsb_module = vk_create_shader((const uint32_t *)ds.data(), ds.size());
+    }
     if (!pr->module) {
         pr->fallback = true;
         GXM_LOGW("missing shader %s (%s, %u params, %u instrs) at 0x%08x", name, pr->fragment ? "fragment" : "vertex", h->parameter_count,

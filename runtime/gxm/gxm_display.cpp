@@ -14,6 +14,7 @@ uint32_t cb_bufs[8] = { 0 }; uint32_t cb_next = 0;
 uint64_t t0_us = 0;
 std::atomic<uint64_t> s_last_set_vc{ 0 }, s_prev_flip{ 0 };
 std::atomic<uint64_t> s_last_set_us{ 0 }, s_prev_flip_us{ 0 };   /* free-running (>60 Hz) pacing: wall time of the last SetFrameBuf / of the previous frame boundary */
+std::atomic<bool> s_multi_paced{ false };   /* free-running: Multi(n) already paced this frame, so the WaitSetFrameBuf() that follows must not wait again */
 bool g_free = false;   /* >60 Hz: no vblank grid (a frame that misses its 8.3 ms slot is shown when ready instead of waiting for the next grid line: 60/40 fps quantisation); GXM_VBLANK_GRID=1 = old behaviour */
 uint64_t g_vhz = 60;   /* virtual vblank rate: 60 (Vita), 120 when GR_FRAMERATE >= 90 (the 120 fps patch set) */
 }
@@ -45,7 +46,18 @@ static void *c_dbg = nullptr;
 /* sceDisplayWaitSetFrameBuf(): return when the most recently set frame buffer is on screen (next vblank after the set); no extra frame pacing.
  * (The game calls Multi(2) from the display callback and this one right after; treating it as another 1-vblank wait gave 3 vblanks/frame = 20 fps.) */
 void display_wait_displayed() {
-    if (g_free) return;   /* MAILBOX shows the frame immediately; the per-frame pacing is display_wait_vblank */
+    if (g_free) {
+        /* Free-running (>60 Hz): the 60/120 fps patch sets drop the Multi(2) cap call, so THIS is the only per-frame wait the game makes: it is the pacing point.
+         * Boundary = previous boundary + 1 period (8.33 ms); a late frame resyncs to now (shown late, never early; no grid snapping). If Multi(n) paced already, skip. */
+        if (s_multi_paced.exchange(false)) return;
+        uint64_t tf = rt_time_us();
+        const uint64_t per = 1000000ull / g_vhz, prev = s_prev_flip_us.load();
+        uint64_t target = prev ? prev + per : tf;
+        if (tf < target) sleep_until_us(target); else target = tf;
+        s_prev_flip_us.store(target);
+        g_vblank_wait_us += rt_time_us() - tf;
+        return;
+    }
     uint64_t t0 = rt_time_us(), now_vc = display_vcount(), set_vc = s_last_set_vc.load();
     if (!set_vc || set_vc > now_vc) return;
     uint64_t eff = set_vc + 1;
@@ -62,6 +74,7 @@ void display_wait_vblank(uint32_t n) {
         uint64_t target = prev ? prev + n * per : t0;
         if (t0 < target) sleep_until_us(target); else target = t0;
         s_prev_flip_us.store(target);
+        s_multi_paced.store(true);
         g_vblank_wait_us += rt_time_us() - t0;
         return;
     }
@@ -86,6 +99,7 @@ void display_set_framebuf(GuestCtx *c, uint32_t fb_guest, uint32_t sync) {
     s_last_set_vc.store(display_vcount());       /* time of the call, before the (possibly slow) present */
     vk_present(fb);
     g_present_us += rt_time_us() - t0;
+    { static const bool on = getenv("GXM_FPSLOG") != nullptr; static uint64_t n = 0, last = 0; if (on) { n++; uint64_t t = rt_time_us(); if (!last) last = t; if (t - last >= 1000000) { GXM_LOGI("present fps: %.1f (t=%.1fs)", n * 1e6 / (double)(t - last), (t - t0_us) / 1e6); n = 0; last = t; } } }
 }
 
 static void display_thread(GuestCtx *c) {

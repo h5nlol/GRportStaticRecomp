@@ -8,6 +8,7 @@
     <string name="menu_fps_off">Hide FPS overlay</string>
     <string name="menu_settings">Graphics &amp; control settings</string>
     <string name="menu_settings_confirm">The game has to restart to change settings. Progress since the last save is lost. Continue?</string>
+    <string name="menu_launcher">Quit to launcher</string>
     <string name="menu_quit">Quit game</string>
     <string name="menu_quit_confirm">Quit Gravity Rush? Progress since the last save is lost.</string>
     <string name="menu_cancel">Cancel</string>

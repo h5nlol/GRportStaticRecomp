@@ -211,7 +211,8 @@ uint64_t vk_last_serial() { std::lock_guard<std::mutex> lk(V.sub_mu); return V.n
  * under g_be_mu (a pending slot stays `recording` so it is neither reused nor lets the ring tail move). GXM_BATCH_SUBMIT=0 disables. */
 struct PendSub { VkCommandBuffer cbs[2]; uint32_t ncb; SubmitRec rec; int slot; uint64_t re; };
 static std::vector<PendSub> g_pend;
-static const bool g_batch = !getenv("GXM_BATCH_SUBMIT") || atoi(getenv("GXM_BATCH_SUBMIT")) != 0;
+void gxm_env_reload();   /* gxm_vk_draw.cpp */
+static bool g_batch = !getenv("GXM_BATCH_SUBMIT") || atoi(getenv("GXM_BATCH_SUBMIT")) != 0;
 
 /* queue_mu held. take_pending: the queued pieces go first in the same submit (their SubmitRec parts ride along in rec.subs). */
 static uint64_t submit_locked(const VkCommandBuffer *cbs, uint32_t ncb, VkSemaphore wait, VkPipelineStageFlags wstage, VkSemaphore signal, SubmitRec &rec, bool take_pending) {
@@ -410,24 +411,50 @@ static bool create_device() {
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }; qci.queueFamilyIndex = V.qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     /* framebuffer fetch: prefer VK_EXT/ARM_rasterization_order_attachment_access (Adreno, Mali), else self-dependency + barrier */
-    bool have_roaa = false; const char *roaa_name = nullptr;
+    bool have_roaa = false, roaa_d = false, roaa_s = false; const char *roaa_name = nullptr;
     for (auto &x : exts) { if (!strcmp(x.extensionName, "VK_EXT_rasterization_order_attachment_access")) { roaa_name = "VK_EXT_rasterization_order_attachment_access"; break; } }
     if (!roaa_name) for (auto &x : exts) if (!strcmp(x.extensionName, "VK_ARM_rasterization_order_attachment_access")) roaa_name = "VK_ARM_rasterization_order_attachment_access";
     VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT };
     if (roaa_name && vkGetPhysicalDeviceFeatures2) {
         VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 }; f2.pNext = &roaa; vkGetPhysicalDeviceFeatures2(V.phys, &f2);
         have_roaa = roaa.rasterizationOrderColorAttachmentAccess == VK_TRUE;
+        roaa_d = roaa.rasterizationOrderDepthAttachmentAccess == VK_TRUE; roaa_s = roaa.rasterizationOrderStencilAttachmentAccess == VK_TRUE;
     }
     const char *force = getenv("GXM_FBFETCH");   /* A = rasterization order, B = barrier */
     if (force && (force[0] == 'B' || force[0] == 'b')) have_roaa = false;
+    /* round 8: every tested configuration WITH the in-pass fb-fetch barrier (path A + barrier = 0.15.0/0.16.0 default and GXM_FBFETCH=A, path B = 0.16.0 default)
+     * shows bin/quadrant-shaped corruption on Adreno 830 (green/magenta discs, black boxes, a stale top-left screen quarter, striped distortion: fb_1130c, fb_1201, fb_1202);
+     * the only configuration without it is path A without barriers (<= 0.14, fb_1130b), which veils. The round-7 "Adreno -> path B" default is reverted. */
     V.fbf_mode = have_roaa ? 1 : 2;
     if (have_roaa) dev_exts.push_back(roaa_name);
     GXM_LOGI("device caps: api %u.%u.%u driver 0x%x mirrorClampToEdge=%d imageFormatList=%d fillModeNonSolid=%d clipDistance=%d maxStorageBufferRange=%u maxPushConstants=%u maxImageDim2D=%u", VK_VERSION_MAJOR(V.props.apiVersion), VK_VERSION_MINOR(V.props.apiVersion), VK_VERSION_PATCH(V.props.apiVersion), V.props.driverVersion, (int)V.have_mirror_clamp, (int)V.have_fmt_list, (int)V.have_fill_nonsolid, (int)V.have_clip_distance, V.props.limits.maxStorageBufferRange, V.props.limits.maxPushConstantsSize, V.props.limits.maxImageDimension2D);
     GXM_LOGI("framebuffer fetch path: %s", have_roaa ? "A (rasterization-order attachment access, no barriers)" : "B (self-dependency + by-region barrier before each fb_fetch draw)");
+    {   /* round 12: one-time list of the framebuffer-fetch related device extensions (phone diagnosis) */
+        std::string fx;
+        for (auto &x : exts) { const char *n = x.extensionName;
+            if (strstr(n, "rasterization_order") || strstr(n, "dynamic_rendering") || strstr(n, "tile_image") || strstr(n, "VK_QCOM") || strstr(n, "blend_operation_advanced") || strstr(n, "fragment_shader_interlock")) { fx += ' '; fx += n; } }
+        GXM_LOGI("fb-fetch related device extensions:%s", fx.empty() ? " (none)" : fx.c_str());
+    }
+    {   /* round 12: programmable blending through dual-source blending (no in-pass attachment reads at all) */
+        const char *e = getenv("GXM_FBF_DSB"); const bool want = !e || atoi(e) != 0;
+        V.dsb = want && V.feats.dualSrcBlend && V.feats.fragmentStoresAndAtomics && V.props.limits.maxFragmentDualSrcAttachments >= 1;
+        if (V.dsb) { f.dualSrcBlend = VK_TRUE; f.fragmentStoresAndAtomics = VK_TRUE; }
+        GXM_LOGI("framebuffer fetch via dual-source blending: %d (dualSrcBlend %d, fragmentStoresAndAtomics %d, maxFragmentDualSrcAttachments %u; GXM_FBF_DSB=0 = input-attachment path only)",
+                 (int)V.dsb, (int)V.feats.dualSrcBlend, (int)V.feats.fragmentStoresAndAtomics, V.props.limits.maxFragmentDualSrcAttachments);
+    }
     VkPhysicalDeviceFeatures2 f2en{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 }; f2en.features = f;
     VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_en{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT };
     roaa_en.rasterizationOrderColorAttachmentAccess = VK_TRUE;
+    gxm_env_reload(); g_batch = !getenv("GXM_BATCH_SUBMIT") || atoi(getenv("GXM_BATCH_SUBMIT")) != 0;
+    { const char *e = getenv("GXM_ROA_DS"); const bool on = !e || atoi(e) != 0; V.roaa_ds = (have_roaa && on) ? ((roaa_d ? 1 : 0) | (roaa_s ? 2 : 0)) : 0; roaa_en.rasterizationOrderDepthAttachmentAccess = (V.roaa_ds & 1) ? VK_TRUE : VK_FALSE; roaa_en.rasterizationOrderStencilAttachmentAccess = (V.roaa_ds & 2) ? VK_TRUE : VK_FALSE; GXM_LOGI("rasterization-order depth/stencil access bits: %d (GXM_ROA_DS=0 disables)", V.roaa_ds); }
     if (have_roaa) f2en.pNext = &roaa_en;
+    {   /* round 5 (veiling): the S25+ (Adreno 830) draw list is identical to the desktop one, but a later fb_fetch effect reads the colour from BEFORE an earlier overlapping one
+         * ("one effect erases the effects behind it", sky-coloured holes in the vortex): the driver does not order input-attachment reads between draws on path A in every case.
+         * Keep the rasterization-order flags (intra-draw overlap) and add the path-B self-dependency + by-region barrier before each fetch draw. */
+        const char *e = getenv("GXM_FBF_BARRIER"); const bool adreno = V.props.vendorID == 0x5143u;
+        V.fbf_barrier = V.fbf_mode == 1 && (e ? atoi(e) != 0 : false); (void)adreno;   /* round 8: default OFF on every GPU (in-pass barriers corrupt bins on Adreno); GXM_FBF_BARRIER=1 = round-5..7 behaviour */
+        GXM_LOGI("framebuffer fetch barrier on path A: %d (GXM_FBF_BARRIER=1 enables, default off since round 8)", (int)V.fbf_barrier);
+    }
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO }; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.pNext = &f2en; dci.pEnabledFeatures = nullptr;
     dci.enabledExtensionCount = (uint32_t)dev_exts.size(); dci.ppEnabledExtensionNames = dev_exts.data();
     VkResult r = vkCreateDevice(V.phys, &dci, nullptr, &V.dev);
@@ -447,8 +474,9 @@ static void create_layouts_and_ring() {
     vkBindBufferMemory(V.dev, V.ring, V.ring_mem.mem, V.ring_mem.off);
     V.ring_ptr = V.ring_mem.mapped;
     /* set 0: ring SSBO */
-    VkDescriptorSetLayoutBinding b0{ 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-    VkDescriptorSetLayoutCreateInfo l0{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO }; l0.bindingCount = 1; l0.pBindings = &b0;
+    VkDescriptorSetLayoutBinding b0[2] = { { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+                                          { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } };   /* binding 1: round-12 fb-fetch non-affine flags (dual-source variants) */
+    VkDescriptorSetLayoutCreateInfo l0{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO }; l0.bindingCount = 2; l0.pBindings = b0;
     VKCHK(vkCreateDescriptorSetLayout(V.dev, &l0, nullptr, &V.dsl0));
     /* set 1: 16 fragment + 16 vertex samplers */
     VkDescriptorSetLayoutBinding b1[33];
@@ -461,7 +489,7 @@ static void create_layouts_and_ring() {
     VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }; pli.setLayoutCount = 2; pli.pSetLayouts = dsls; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     VKCHK(vkCreatePipelineLayout(V.dev, &pli, nullptr, &V.pl));
     /* static set 0 */
-    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
     VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO }; dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     VKCHK(vkCreateDescriptorPool(V.dev, &dpi, nullptr, &V.dpool0));
     VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO }; dai.descriptorPool = V.dpool0; dai.descriptorSetCount = 1; dai.pSetLayouts = &V.dsl0;
@@ -469,6 +497,17 @@ static void create_layouts_and_ring() {
     VkDescriptorBufferInfo dbi{ V.ring, 0, VK_WHOLE_SIZE };
     VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; w.dstSet = V.dset0; w.dstBinding = 0; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &dbi;
     vkUpdateDescriptorSets(V.dev, 1, &w, 0, nullptr);
+    {   /* round 12: fb-fetch flags buffer (4096 uints, host-visible, zeroed); always bound so the layout is valid even without dual-source support */
+        VkBufferCreateInfo fbi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO }; fbi.size = 4096 * 4; fbi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VKCHK(vkCreateBuffer(V.dev, &fbi, nullptr, &V.fbf_flags));
+        VkMemoryRequirements fr; vkGetBufferMemoryRequirements(V.dev, V.fbf_flags, &fr);
+        V.fbf_flags_mem = gpu_alloc(fr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true);
+        vkBindBufferMemory(V.dev, V.fbf_flags, V.fbf_flags_mem.mem, V.fbf_flags_mem.off);
+        V.fbf_flags_ptr = (volatile uint32_t *)V.fbf_flags_mem.mapped; memset(V.fbf_flags_mem.mapped, 0, 4096 * 4);
+        VkDescriptorBufferInfo fdi{ V.fbf_flags, 0, VK_WHOLE_SIZE };
+        VkWriteDescriptorSet w1{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; w1.dstSet = V.dset0; w1.dstBinding = 1; w1.descriptorCount = 1; w1.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w1.pBufferInfo = &fdi;
+        vkUpdateDescriptorSets(V.dev, 1, &w1, 0, nullptr);
+    }
     /* pipeline cache */
     std::vector<uint8_t> blob;
     const char *dr = plat_data_root();
@@ -697,6 +736,7 @@ void vk_present(const DisplayFB &fb) {
         }
         V.frame++; V.epoch++;
         if (V.frame % 300 == 0) GXM_LOGI("gxm perf: vkQueueSubmit %llu (+%llu scene pieces batched into them), direct depth samples %llu, depth/stencil copies %llu, uniform bytes compared %llu MB", (unsigned long long)g_prof.submits.load(), (unsigned long long)g_prof.merged.load(), (unsigned long long)g_prof.tap_direct.load(), (unsigned long long)g_prof.tap_n.load(), (unsigned long long)g_prof.ub_bytes.load() >> 20);
+        if (V.frame % 300 == 0) { static uint64_t last_fs = 0; uint64_t fs = g_prof.split_fbfs.load(); extern int g_fbf_split_mode; if (g_fbf_split_mode || fs) GXM_LOGI("fbf-split (GXM_FBF_SPLIT=%d): %.1f pass splits per frame before fb_fetch draws (last 300 frames), %llu total", g_fbf_split_mode, (double)(fs - last_fs) / 300.0, (unsigned long long)fs); last_fs = fs; }
         { extern void vk_save_pipeline_cache_if_dirty(); if (V.frame % 900 == 0) vk_save_pipeline_cache_if_dirty(); }   /* every ~15 s at 60 fps, only if new pipelines appeared */
         if (V.frame % 300 == 0) { static uint64_t t0 = rt_time_us(), last = t0, lf = 0; uint64_t now = rt_time_us(); GXM_LOGI("presented %llu frames, %.1f fps recently", (unsigned long long)V.frame, (V.frame - lf) * 1e6 / (double)(now - last));
           if (true) GXM_LOGI("profile (ms, cumulative): pipeline %llu (%llu), texture-create %llu (%llu), texture-hash %llu, sync-wait %llu, slot-wait %llu, ring-wait %llu, writeback-wait %llu; present internals: acquire %llu pcb-wait %llu queuePresent %llu; display: gpu-wait %llu queue-idle %llu present %llu vblank-wait %llu callback %llu; render-thread cpu (ms): draw %llu [idx-scan+vertex/index copy %llu, uniform copy %llu, descriptor-sets %llu, pipeline-lookup+state+record %llu, of which lock-free pre-pass (index scan + uniform hash) %llu] begin-scene %llu end-scene %llu; scenes %llu draws %llu splits %llu; visibility queries %llu (over-budget %llu), results %llu (zero %llu); split reasons: self-sample %llu fb-fetch-switch %llu ring/desc %llu render-area %llu (area-limited passes %llu); depth/stencil taps %llu (%llu MB), sub-rect crops %llu (%llu MB); uniform buffers re-checked %llu, changed after draw: user buffers %llu, default buffers %llu", (unsigned long long)g_prof.pipe_us / 1000, (unsigned long long)g_prof.pipes.load(), (unsigned long long)g_prof.tex_us / 1000, (unsigned long long)g_prof.texs.load(), (unsigned long long)g_prof.hash_us / 1000, (unsigned long long)g_prof.sync_us / 1000, (unsigned long long)g_prof.slot_us / 1000, (unsigned long long)g_prof.ring_us / 1000, (unsigned long long)g_prof.wb_us / 1000, (unsigned long long)g_prof.acq_us / 1000, (unsigned long long)g_prof.pcbwait_us / 1000, (unsigned long long)g_prof.presq_us / 1000, (unsigned long long)g_gpuwait_us.load() / 1000, (unsigned long long)g_idle_us.load() / 1000, (unsigned long long)g_present_us.load() / 1000, (unsigned long long)g_vblank_wait_us.load() / 1000, (unsigned long long)g_cb_us.load() / 1000, (unsigned long long)g_prof.draw_us / 1000, (unsigned long long)g_prof.s_idx / 1000, (unsigned long long)g_prof.s_ubvb / 1000, (unsigned long long)g_prof.desc_us / 1000, (unsigned long long)g_prof.s_rec / 1000, (unsigned long long)g_prof.pre_us / 1000, (unsigned long long)g_prof.begin_us / 1000, (unsigned long long)g_prof.end_us / 1000, (unsigned long long)g_prof.scenes.load(), (unsigned long long)g_prof.draws.load(), (unsigned long long)g_prof.split.load(), (unsigned long long)g_prof.vis_q.load(), (unsigned long long)g_prof.vis_over.load(), (unsigned long long)g_prof.vis_total.load(), (unsigned long long)g_prof.vis_zero.load(), (unsigned long long)g_prof.split_self.load(), (unsigned long long)g_prof.split_fbf.load(), (unsigned long long)g_prof.split_ring.load(), (unsigned long long)g_prof.split_area.load(), (unsigned long long)g_prof.area_passes.load(), (unsigned long long)g_prof.tap_n.load(), (unsigned long long)g_prof.tap_kb.load() / 1024, (unsigned long long)g_prof.crop_n.load(), (unsigned long long)g_prof.crop_kb.load() / 1024, (unsigned long long)g_prof.ub_checked.load(), (unsigned long long)g_prof.ub_late.load(), (unsigned long long)g_prof.ub_late_def.load()); last = now; lf = V.frame; }

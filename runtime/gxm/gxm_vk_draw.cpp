@@ -52,12 +52,13 @@ struct Scene {
     VkRenderPass rp = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; VkFormat cfmt = VK_FORMAT_UNDEFINED, dfmt = VK_FORMAT_UNDEFINED;
     bool has_stencil = false;
     uint64_t anc_pend[8]; int anc_npend = 0;   /* widescreen HUD: unmeasured first-sight draws that had no earlier neighbour (resolved by the next measured draw) */
+    bool anc_last_pill = false;   /* the last measured draw was a bottom-band answer-pill piece (fb19: its unmeasured paw follows it) */
     int anc_last = 0, anc_age = 99;   /* widescreen HUD: class of the last anchored draw and HUD draws since (cluster inheritance for draws without a measurable extent) */
     bool tm_seen = false, cap_seen = false;   /* widescreen: a 3D composite (tone map) was drawn in this scene / a captured full-screen frame was blitted (pause menu) */
     uint32_t vw = 0, vh = 0; float scale = 2.0f; float sx = 2.0f;   /* scale = host px per Vita px in y (and in x for 2D/HUD); sx = x scale of the bound target (wider for widescreen-widened 3D targets) */
     SyncObj *vsync = nullptr, *fsync = nullptr;
-    bool dstore = false; bool fbf = false; VkImageView att_view = VK_NULL_HANDLE;
-    uint64_t scene_id = 0; uint64_t pass_id = 0; int pass_draws = 0;
+    bool dstore = false; bool dforce = false; uint64_t dkey = 0; bool fbf = false; VkImageView att_view = VK_NULL_HANDLE;
+    uint64_t scene_id = 0; uint64_t pass_id = 0; int pass_draws = 0, pass_nf = 0;   /* pass_nf: non-fetch draws in this pass (GXM_FBF_SPLIT=2) */
     /* bound state tracking */
     VkPipeline pipe = VK_NULL_HANDLE; VkDescriptorSet tset = VK_NULL_HANDLE; bool dset0 = false;
     bool vp_valid = false; VkViewport vp{}; VkRect2D sc{}; bool sc_valid = false;
@@ -72,6 +73,7 @@ struct Scene {
     bool area_full = true; struct Rc2 { int32_t x0, y0, x1, y1; } area{ 0, 0, 0, 0 };   /* render area of the current pass (scaled pixels) when not the whole target */
     std::vector<Notification> pending_notifs;
     std::vector<RImg *> dsamp;   /* depth images sampled directly in this scene (layout DEPTH_STENCIL_READ_ONLY until the scene ends) */
+    float msx = 1.0f, msy = 1.0f;   /* round 10: surface pixels per render-target pixel (MSAA 4x render target with SCALE_NONE surface: the guest's viewport / region clip / fragment position are in RT pixels) */
 };
 thread_local Scene S;
 
@@ -101,6 +103,8 @@ uint64_t hash_words(const uint8_t *p, size_t n) {
 bool env_flag(const char *n, bool def) { const char *e = getenv(n); return e ? atoi(e) != 0 : def; }
 struct UbStat { std::atomic<uint64_t> n{0}, miss{0}, bytes{0}, mbytes{0}; }; UbStat g_ubs[2][8]; bool g_ubstat = getenv("GXM_UBSTAT") != nullptr;
 bool g_color_load = true, g_skip_missing = true; int g_trace = 0;
+static int g_dstore_mode = getenv("GXM_DEPTH_STORE") ? atoi(getenv("GXM_DEPTH_STORE")) : 1;   /* 0 = old behaviour (guest flag only), 1 = learn which scenes split (default), 2 = always store depth */
+static std::unordered_set<uint64_t> g_split_hist;
 bool g_vislog = getenv("GXM_VISLOG") != nullptr;   /* debug: log every occlusion query (state at begin, result at completion) */
 bool g_visforce = getenv("GXM_VIS_FORCE") != nullptr;   /* debug: every visibility test reports visible */
 int g_vis_hold = getenv("GXM_VIS_HOLD") ? atoi(getenv("GXM_VIS_HOLD")) : 2;   /* visibility results: zero results are held back as visible for this many consecutive cycles after the last visible one (0 = off) */
@@ -108,9 +112,11 @@ bool g_no_ub_extent = getenv("GXM_NO_UB_EXTENT") != nullptr;   /* debug: ignore 
 bool g_depth_direct = !getenv("GXM_DEPTH_COPY");   /* GXM_DEPTH_COPY=1: old path, copy depth textures through the ring */
 int g_ub_late = 0;   /* GXM_UB_LATE=1: count uniform buffers whose guest memory changed between the draw and the end of the pass; =2: also re-upload them (GPU-time read, as on the Vita) */
 bool g_render_area = false;   /* GXM_RENDER_AREA=1: passes started by a self-sampling split only cover the rectangle of the draw that caused it (cheaper load/store on tilers) */
+bool g_fbf_extdep = true;   /* GXM_FBF_EXTDEP=0: render-pass external dependencies without INPUT_ATTACHMENT_READ (pre round 6); read in gxm_env_reload (device init, before any render pass) */
 #define TRACE(...) do { if (g_trace) rt_log(RT_LOG_INFO, "GXMT: " __VA_ARGS__); } while (0)
 
 }  // namespace
+int gxm_trace_level() { return g_trace; }
 
 /* ================================================================================================ */
 /* hooks used by gxm_vk_core.cpp                                                                     */
@@ -185,14 +191,33 @@ void vkd_complete_rec(SubmitRec &rec) {
     uint32_t qlo = ~0u, qhi = 0; for (auto &v : rec.vis) if (v.q != ~0u) { qlo = std::min(qlo, v.q); qhi = std::max(qhi, v.q); }
     static thread_local std::vector<uint32_t> qres; bool qok = false;
     if (qlo != ~0u && qhi < QUERY_MAX) { qres.assign(qhi - qlo + 1, 1); { /* no WAIT: the scene fence has signalled, so every query that was ended is available; one that was never ended (skipped draw inside the range) stays at its preset 1 = visible instead of blocking the completion thread */ VkResult qr = vkGetQueryPoolResults(V.dev, qp, qlo, qhi - qlo + 1, qres.size() * 4, qres.data(), 4, 0); qok = qr == VK_SUCCESS || qr == VK_NOT_READY; } }
-    static const int hold_n = getenv("GXM_VIS_HOLD") ? g_vis_hold : g_vis_hold * ((getenv("GR_FRAMERATE") ? atoi(getenv("GR_FRAMERATE")) : 0) >= 90 ? 4 : 1);   /* default hold is counted in cycles: scale with the frame rate (2 cycles = 33 ms at 60 fps; 120 fps needs 4 for the same time) */
+    /* round 11 (race marker flicker): hold counted per test of the SAME object; default scaled with the frame rate (2 tests at 30 fps -> 4 at 60, 8 at 120). GXM_VIS_HOLD=n = fixed n. */
+    static const int hold_n = getenv("GXM_VIS_HOLD") ? g_vis_hold : [] { int fps = getenv("GR_FRAMERATE") ? atoi(getenv("GR_FRAMERATE")) : 60; if (fps < 30) fps = 30; return std::max(1, g_vis_hold * fps / 30); }();
+    /* The guest's visibility index is NOT an object id: Gfx::VisibilityTestThread numbers the tests of each cycle 0,1,2.. (FUN_810186da) and stores the result address (&obj->0x1f4) in a
+     * pointer table; FUN_81156aee sums the 4 per-core slots into *ptrs[i] and resets the count. Visible objects are re-tested in frame%5 cohorts, occluded ones every frame, so index i is a
+     * different object almost every cycle and a hold keyed by i was random (an occluded object drained the counter a visible marker needed). Key: the result address read from the
+     * pointer table (vis struct = *(u32*)0x8152659c + 0x3ce8: [0] -> {buffer, size}, [4] count, [5] ptrs), validated against this record's buffer; GXM_VIS_KEY=0 = old index key. */
+    static const bool key_obj = env_flag("GXM_VIS_KEY", true);
+    uint32_t vptrs = 0, vcount = 0;
+    if (key_obj && g_gmem) {
+        uint32_t base, vs, b0, buf; memcpy(&base, g_gmem + 0x8152659cu, 4);
+        if (base >= 0x81000000u && base < 0xF0000000u) {
+            vs = base + 0x3ce8u; memcpy(&b0, g_gmem + vs, 4);
+            if (b0 >= 0x81000000u && b0 < 0xF0000000u) { memcpy(&buf, g_gmem + b0, 4); if (buf == rec.vis_buf) { memcpy(&vcount, g_gmem + vs + 16, 4); memcpy(&vptrs, g_gmem + vs + 20, 4); if (vptrs < 0x81000000u || vptrs >= 0xF0000000u) vptrs = 0; } }
+        }
+        static bool once = false; if (!once) { once = true; GXM_LOGI("visibility hysteresis: %s (hold %d tests; GXM_VIS_KEY=0 = per-index key, GXM_VIS_FORCE=1 = never cull)", vptrs ? "keyed by object result address" : "object table NOT found, per-index key", hold_n); }
+    }
+    static std::unordered_map<uint32_t, uint8_t> hold_obj;
+    if (hold_obj.size() > 65536) hold_obj.clear();
     for (auto &v : rec.vis) {
         uint32_t r = 1;
         if (v.q != ~0u && qok) r = qres[v.q - qlo];
         if (g_visforce) r = 1;
         if (hold_n > 0 && v.idx < 8192 && !v.cont) {   /* temporal hysteresis: a test that flips to 0 for a cycle or two (camera edge, result latency) keeps reporting visible; hiding is delayed, showing never is */
             static std::unordered_map<uint32_t, std::vector<uint8_t>> hold; static thread_local uint32_t hb = ~0u; static thread_local std::vector<uint8_t> *hp = nullptr; if (hb != rec.vis_buf || !hp) { hp = &hold[rec.vis_buf]; if (hp->empty()) hp->assign(8192, 0); hb = rec.vis_buf; } auto &h = *hp;
-            if (r) h[v.idx] = (uint8_t)hold_n; else if (h[v.idx]) { h[v.idx]--; r = 1; }
+            uint32_t okey = 0; if (vptrs && v.idx < vcount) memcpy(&okey, g_gmem + vptrs + v.idx * 4u, 4);
+            if (okey) { uint8_t &ho = hold_obj[okey]; if (r) ho = (uint8_t)hold_n; else if (ho) { ho--; r = 1; } }
+            else if (r) h[v.idx] = (uint8_t)hold_n; else if (h[v.idx]) { h[v.idx]--; r = 1; }
         }
         g_prof.vis_total++; if (!r) g_prof.vis_zero++;
         if (g_vislog) rt_log(RT_LOG_INFO, "VISR slot %d q %u idx %u op %x result %u buf %08x", rec.vis_slot, v.q, v.idx, v.op, r, rec.vis_buf);
@@ -251,14 +276,18 @@ static VkRenderPass get_rp(VkFormat c, VkFormat d, int cl, int dl, bool dstore, 
     VkAttachmentReference cr{ 0, fbf ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, dr{ 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
     VkAttachmentReference ir{ 0, VK_IMAGE_LAYOUT_GENERAL };
     VkSubpassDescription sp{}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &cr; sp.pDepthStencilAttachment = d != VK_FORMAT_UNDEFINED ? &dr : nullptr;
-    if (fbf) { sp.inputAttachmentCount = 1; sp.pInputAttachments = &ir; if (V.fbf_mode == 1) sp.flags = 0x1u /* VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT */; }
+    if (fbf) { sp.inputAttachmentCount = 1; sp.pInputAttachments = &ir; if (V.fbf_mode == 1) { sp.flags = 0x1u /* VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT */; if (d != VK_FORMAT_UNDEFINED) sp.flags |= ((V.roaa_ds & 1) ? 0x2u : 0u) | ((V.roaa_ds & 2) ? 0x4u : 0u); /* DEPTH / STENCIL_ACCESS_BIT */ } }
     const VkPipelineStageFlags all = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    const VkAccessFlags acc = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    /* round 6: the external dependencies must also make earlier passes' colour writes visible to INPUT_ATTACHMENT_READ (the fb-fetch reads). Without it a driver that reads input attachments
+     * through the texture cache (Adreno in sysmem/bypass mode, which the in-pass fbf barriers can select) may see stale lines: the first fetch draws of the effect pass read the colour from
+     * before the fog pass -> dark unfogged rectangles with blocky magenta garbage over the horizon (tester fb_1130c, barrier on). GXM_FBF_EXTDEP=0 = old masks. */
+    const VkAccessFlags acc = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+                              | (fbf && g_fbf_extdep ? VK_ACCESS_INPUT_ATTACHMENT_READ_BIT : 0u);
     VkSubpassDependency dep[3]{};
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].dstSubpass = 0; dep[0].srcStageMask = all; dep[0].srcAccessMask = acc; dep[0].dstStageMask = all; dep[0].dstAccessMask = acc;
     dep[1].srcSubpass = 0; dep[1].dstSubpass = VK_SUBPASS_EXTERNAL; dep[1].srcStageMask = all; dep[1].srcAccessMask = acc; dep[1].dstStageMask = all; dep[1].dstAccessMask = acc;
     VkRenderPassCreateInfo ci{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO }; ci.attachmentCount = na; ci.pAttachments = at; ci.subpassCount = 1; ci.pSubpasses = &sp; ci.dependencyCount = 2; ci.pDependencies = dep;
-    if (fbf && V.fbf_mode == 2) {   /* self-dependency allowing a by-region barrier before each fetch draw */
+    if (fbf && (V.fbf_mode == 2 || V.fbf_barrier)) {   /* self-dependency allowing a by-region barrier before each fetch draw (path B, or path A with GXM_FBF_BARRIER) */
         dep[2].srcSubpass = dep[2].dstSubpass = 0;
         dep[2].srcStageMask = dep[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dep[2].srcAccessMask = dep[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
@@ -356,6 +385,7 @@ static RImg *get_color_img(const SurfaceDesc &cd) {
     if (it != V.colors.end()) {
         RImg *r = it->second;
         if (r->w == w && r->h == h && r->fmt == fmt && r->ggamma == want_gamma) return r;
+        { static int n = 0; if (n++ < 40) GXM_LOGI("color target 0x%08x re-created: %ux%u fmt %d -> %ux%u fmt %d (stride %u -> %u)", cd.data, r->vw, r->vh, (int)r->fmt, cd.width, cd.height, (int)fmt, r->vstride, cd.stride); }
         retire_rimg(r); V.colors.erase(it);
     }
     RImg *r = vkc_create_rimg(cd.data, w, h, fmt, false, false, fmt == VK_FORMAT_R8G8B8A8_UNORM && vkc_format_ok(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
@@ -419,9 +449,9 @@ static void begin_pass(bool continued, const Scene::Rc *area = nullptr) {
         if (continued || ((S.ds.flags & 2) && dep->valid)) { dl = LOP_LOAD; dinit = true; }
         else { dl = LOP_CLEAR; clears[1].depthStencil = { S.ds.bg_depth, (uint32_t)S.ds.bg_stencil }; }
     }
-    S.pass_id = ++V.epoch; S.pass_draws = 0; S.written.clear();
+    S.pass_id = ++V.epoch; S.pass_draws = 0; S.pass_nf = 0; S.written.clear();
     S.fbf = col->fbf_hint;
-    S.rp = get_rp(S.cfmt, dep ? S.dfmt : VK_FORMAT_UNDEFINED, cl, dl, S.dstore, cinit, dinit, S.fbf, hidden);
+    S.rp = get_rp(S.cfmt, dep ? S.dfmt : VK_FORMAT_UNDEFINED, cl, dl, S.dstore || S.dforce, cinit, dinit, S.fbf, hidden);
     S.att_view = col->ggamma ? col->view_srgb : col->view;
     VkImageView views[2] = { S.att_view, dep ? dep->view : VK_NULL_HANDLE };
     VkFramebufferCreateInfo fi{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO }; fi.renderPass = S.rp; fi.attachmentCount = dep ? 2 : 1; fi.pAttachments = views; fi.width = col->w; fi.height = col->h; fi.layers = 1;
@@ -433,6 +463,11 @@ static void begin_pass(bool continued, const Scene::Rc *area = nullptr) {
     S.area_full = true;
     if (area && g_render_area) {
         int32_t x0 = std::max<int32_t>(0, area->x0), y0 = std::max<int32_t>(0, area->y0), x1 = std::min<int32_t>((int32_t)col->w, area->x1), y1 = std::min<int32_t>((int32_t)col->h, area->y1);
+        {   /* align to the render-area granularity (tiler bin size): spec-neutral (area only grows), avoids partial-bin load/store paths of tiler drivers */
+            VkExtent2D g{ 1, 1 }; vkGetRenderAreaGranularity(V.dev, S.rp, &g);
+            if (g.width > 1) { x0 -= x0 % (int32_t)g.width; x1 = std::min<int32_t>((int32_t)col->w, (x1 + (int32_t)g.width - 1) / (int32_t)g.width * (int32_t)g.width); }
+            if (g.height > 1) { y0 -= y0 % (int32_t)g.height; y1 = std::min<int32_t>((int32_t)col->h, (y1 + (int32_t)g.height - 1) / (int32_t)g.height * (int32_t)g.height); }
+        }
         if (x1 > x0 && y1 > y0 && (x1 - x0 < (int32_t)col->w || y1 - y0 < (int32_t)col->h)) { bi.renderArea = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; S.area_full = false; g_prof.area_passes++; S.area = { x0, y0, x1, y1 }; }
     }
     bi.clearValueCount = dep ? 2 : 1; bi.pClearValues = clears;
@@ -454,15 +489,134 @@ bool vk_begin_scene(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &cd, co
  * (pause / Kaiwa dim copy). While either is recent the whole display scene is a UI screen: no edge anchoring, no wing markers, no camera-projected-UI path (those classify per draw by measured extent and flipped between frames) */
 static double g_comic_t = -1e9, g_cap_t = -1e9;
 static const double WIDE_UI_HOLD = 0.35;
+/* Latch release: the 0.35 s hold also kept the gameplay HUD centred for 0.35 s after a pause / info window / Kaiwa closed (gauge, counter and the "Auto-saving" popup jumped to the screen edges
+ * a moment later, tester feedback s25_13 item 4). The hold is released as soon as WIDE_LIVE_FRAMES consecutive display scenes showed the live 3D frame (tone map) with no captured-frame blit and no
+ * ComicDemo mask scene since the previous display scene. GR_HUD_LATCH_RELEASE=0 = old fixed hold. */
+static const int WIDE_LIVE_FRAMES = 2;
+static int g_wide_live = 0; static bool g_comic_scene = false, g_latch_release = true;
+static bool g_wide_overlay = true, g_wide_backdrop = true, g_wide_latch2 = true;   /* fb s25_16 toggles (read in gxm_env_reload; =0 restores old behaviour) */
+static uint32_t g_live_disp = 0; static bool g_frame_live_ok = false;
+static uint32_t g_dlg_disp = 0; static bool g_dlg_tmbg = false;
+/* fb s25_17 (widescreen_status.md section 16; read in gxm_env_reload, =0 restores the 0.18.0 behaviour):
+ * GR_WIDE_MAPFILL: the START-menu map (2048x1024 map texture panned far past the 16:9 box, over a bright full-screen flat fill) is drawn unclipped with square pixels into the wings;
+ * GR_WIDE_BLACKWINGS: every display frame starts with black wings (cutscene / movie frames drawn only into the 16:9 box showed the stale previous frame there);
+ * GR_WIDE_INTROCARD: the new-game intro's camera-attached 3D card plane (Japan Studio black card -> white light fade) is stretched by the widescreen factor so it covers the widened view;
+ * GR_HUD_DIALOG_BACK: the bottom-left "Back" pill mirrors the "Continue" pill rule (left screen edge). */
+static bool g_wide_mapfill = true, g_wide_blackwings = true, g_wide_introcard = true, g_hud_dialog_back = true;
+static bool g_wide_cappanel = true, g_capdraw = false;   /* fb19 item 7 (GR_WIDE_CAPPANEL): g_capdraw = the current draw samples a widened captured frame */
+static bool g_wide_blackwings2 = true, g_wide_fsquad = true; static bool g_wide_camplane = true;   /* fb s25_19 toggles (GR_WIDE_BLACKWINGS2, GR_WIDE_FSQUAD) */
+static bool g_dlg_brightbg = false;   /* per display frame: a bright full-screen flat fill was drawn (map screen) */
 static double wide_now() { return rt_time_us() / 1000000.0; }
 static bool wide_ui_screen() { double t = wide_now(); return t - g_comic_t < WIDE_UI_HOLD || t - g_cap_t < WIDE_UI_HOLD; }
+/* debug draw ring (GXM_DRAWRING=1): last ~RING_N draws; when the file `gxm_trigger` appears in the cwd it is written to gxm_drawlog_<n>.txt (and the file removed). For catching short effects played by hand. */
+struct DrawRec { uint64_t frame, scene, vs, fs; uint32_t tgt, wh; int8_t fetch; int8_t bf; uint8_t bm; uint8_t zf; uint8_t zw; uint8_t fpon; uint32_t cnt, t0, t1; };
+static std::vector<DrawRec> g_dring; static size_t g_dring_n = 0; static bool g_dring_on = getenv("GXM_DRAWRING") != nullptr;
+void gxm_drawring_add(uint64_t frame, uint64_t scene, uint64_t vs, uint64_t fs, uint32_t tgt, uint32_t wh, int fetch, int bf, int bm, uint32_t cnt, uint32_t zf, uint32_t zw, int fpon, uint32_t t0, uint32_t t1) {
+    if (!g_dring_on) return;
+    const size_t N = 150000; if (g_dring.empty()) g_dring.resize(N);
+    g_dring[g_dring_n++ % N] = { frame, scene, vs, fs, tgt, wh, (int8_t)fetch, (int8_t)bf, (uint8_t)bm, (uint8_t)zf, (uint8_t)zw, (uint8_t)fpon, cnt, t0, t1 };
+}
+static void gxm_drawring_poll() {
+    if (!g_dring_on || g_dring.empty()) return;
+    static int tick = 0; if (++tick % 8) return;
+    static std::string dir = [] { const char *d = getenv("GXM_CAPTURE_DIR"); std::string s = d ? d : ""; if (!s.empty() && s.back() != '/' && s.back() != 92) s += '/'; return s; }();
+    std::string trig = dir + "gxm_trigger";
+    FILE *t = fopen(trig.c_str(), "rb"); if (!t) return; fclose(t); remove(trig.c_str());
+    static int n = 0; char name[64]; snprintf(name, sizeof name, "gxm_drawlog_%d.txt", n++);
+    std::string path = dir + name;
+    FILE *f = fopen(path.c_str(), "w"); if (!f) { GXM_LOGW("draw ring: cannot write %s", path.c_str()); return; }
+    const size_t N = g_dring.size(); size_t cnt = std::min(g_dring_n, N), start = g_dring_n - cnt;
+    /* run-length encoded: consecutive draws identical in everything but frame/scene are written once with xN */
+    size_t i = 0;
+    while (i < cnt) {
+        const DrawRec &r = g_dring[(start + i) % N]; size_t j = i + 1;
+        while (j < cnt) { const DrawRec &q = g_dring[(start + j) % N]; if (q.vs != r.vs || q.fs != r.fs || q.tgt != r.tgt || q.wh != r.wh || q.fetch != r.fetch || q.bf != r.bf || q.bm != r.bm || q.zf != r.zf || q.zw != r.zw || q.fpon != r.fpon || q.cnt != r.cnt || q.t0 != r.t0 || q.t1 != r.t1 || q.frame != r.frame) break; j++; }
+        fprintf(f, "f%llu s%llu vs=%016llx fs=%016llx tgt=%08x %ux%u fetch=%d bf=%d bm=%x zf=%u zw=%u fp=%d cnt=%u t0=%08x t1=%08x", (unsigned long long)r.frame, (unsigned long long)r.scene, (unsigned long long)r.vs, (unsigned long long)r.fs, r.tgt, r.wh >> 16, r.wh & 0xffff, r.fetch, r.bf, r.bm, r.zf, r.zw, r.fpon, r.cnt, r.t0, r.t1);
+        if (j - i > 1) fprintf(f, " x%zu", j - i); fputc(10, f); i = j;
+    }
+    fclose(f); GXM_LOGI("draw ring written: %s (%zu draws)", path.c_str(), cnt);
+}
+/* draw ring: t0 = bitmask of fragment texture units sampling the CURRENT colour target (self-sample), t1 = units sampling another render target (bit 16+u) / a depth-stencil buffer (bit 24+u) */
+static uint32_t ring_tex_mask(Ctx &c, Program *vprog, Program *fprog, bool fp_on, int which) {
+    if (!g_dring_on) return 0;
+    uint32_t m0 = 0, m1 = 0; (void)vprog;
+    Program *pr = fp_on ? fprog : nullptr; if (!pr) return 0;
+    for (int i = 0; i < 16; i++) {
+        if (!((pr->tex_used >> i) & 1) || !c.ftex_set[i]) continue;
+        TexInfo t; tex_parse(c.ftex[i], t); if (!t.data || t.cube) continue;
+        uint32_t a, b; RImg *r = find_rt(t.data, &a, &b);
+        if (r) { if (r == S.col) m0 |= 1u << i; else m1 |= 1u << (16 + i); }
+        else if (V.depth_by_addr.find(t.data) != V.depth_by_addr.end()) m1 |= 1u << (24 + i);
+    }
+    return which ? m1 : m0;
+}
+/* GR_WIDE_BLACKWINGS: the display targets are loaded, not cleared, so wings that the frame never writes keep an old frame. Cutscene / movie frames composed only in the 16:9 box showed the last gameplay
+ * frame frozen in the wings (tester fb_1205 shot_39..41). The Vita has no wings, so nothing the game draws relies on their old contents: the first display scene of every display frame (new display buffer
+ * address) starts with black wings; full-width draws (tone map, captured-frame blit, fades) overwrite them as before. */
+static void dlg_frame_track(); static bool is_display_target(); static float hud_off();
+/* GXM_BARS_TRACE=<seconds>: per display scene / widened-target scene summary from that log time (side-bar analysis, widescreen_status.md section 21) */
+static bool bars_trace_on() { static const char *e = getenv("GXM_BARS_TRACE"); return e && rt_time_us() / 1000000.0 >= atof(e); }
+static uint32_t g_bt_full = 0, g_bt_box = 0, g_bt_n = 0;   /* GXM_BARS_TRACE: draws of the current scene mapped full width / into the box */
+static std::unordered_set<uint32_t> g_bw_presented;   /* GR_WIDE_BLACKWINGS3: display buffers presented since their wings were last cleared (guarded by g_be_mu) */
+static bool g_wide_blackwings3 = true, g_wide_boxcover = true;
+/* GR_WIDE_BOXCOVER (section 21, fb s25_20 item 4b): an OPAQUE draw that is mapped into the centred 16:9 box and covers the whole box (a full-screen panel / movie / cutscene frame shown letterboxed)
+ * hides everything drawn before it on the Vita, including what an earlier full-width draw (old captured gameplay frame behind a comic / cutscene panel) put into the wings. The wings are cleared to
+ * black right before such a draw, so letterboxed content always has black bars whatever was drawn earlier in the frame. */
+static void wide_wings_clear_now() {
+    const int32_t W = (int32_t)S.col->w, H_ = (int32_t)S.col->h, bo = (int32_t)hud_off(), bw = (int32_t)ceilf(S.vw * S.scale);
+    VkClearRect rr[2]; uint32_t nr = 0; const int32_t xs[2][2] = { { 0, bo }, { bo + bw, W } };
+    for (auto &x : xs) if (x[1] > x[0]) { rr[nr].rect = { { x[0], 0 }, { (uint32_t)(x[1] - x[0]), (uint32_t)H_ } }; rr[nr].baseArrayLayer = 0; rr[nr].layerCount = 1; nr++; }
+    if (!nr) return;
+    VkClearAttachment ca{}; ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ca.colorAttachment = 0; ca.clearValue.color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+    vkCmdClearAttachments(V.slots[g_cur_slot].cb, 1, &ca, nr, rr);
+}
+static void wide_black_wings() {
+    if (!g_wide_blackwings || g_wide_aspect <= 0.0f || S.sx == S.scale || !is_display_target() || vkc_aspect_narrow()) return;
+    /* a new display frame = new display buffer address OR a new present: cutscene / movie frames can be rendered into the SAME buffer several presents in a row (address unchanged), then the
+     * address test alone never cleared the wings again and they kept old gameplay (tester fb_1207 bars_a/b). GR_WIDE_BLACKWINGS2=0 = address test only. */
+    /* GR_WIDE_BLACKWINGS3 (section 21, default 1): "new present" = THIS buffer was presented since its wings were last cleared (flag set in vkd_find_present_image), not "V.frame changed". The game renders
+     * one display frame as several scenes into the same buffer (title / Kaiwa: scene 1 = full-width background, scene 2 = UI); the present of the PREVIOUS buffer often lands between them, so the
+     * V.frame test cleared the wings again before scene 2 and erased the background drawn there: black wings or background depending on thread timing = the dialogue flicker (fb s25_20 item 4c). */
+    static uint64_t s_bw_frame = ~0ull;
+    const bool newframe = g_wide_blackwings3 ? (g_bw_presented.erase(S.cd.data) > 0) : (g_wide_blackwings2 && s_bw_frame != V.frame);
+    if (S.cd.data == g_dlg_disp && !newframe) return;
+    if (g_wide_blackwings3) g_bw_presented.erase(S.cd.data);
+    s_bw_frame = V.frame;
+    if (bars_trace_on()) GXM_LOGI("bars: clear wings f%llu s%llu disp 0x%08x", (unsigned long long)V.frame, (unsigned long long)S.scene_id, S.cd.data);
+    dlg_frame_track();   /* this scene starts a new display frame */
+    const int32_t W = (int32_t)S.col->w, H_ = (int32_t)S.col->h, bo = (int32_t)hud_off(), bw = (int32_t)ceilf(S.vw * S.scale);
+    VkClearRect rr[2]; uint32_t nr = 0; const int32_t xs[2][2] = { { 0, bo }, { bo + bw, W } };
+    for (auto &x : xs) if (x[1] > x[0]) { rr[nr].rect = { { x[0], 0 }, { (uint32_t)(x[1] - x[0]), (uint32_t)H_ } }; rr[nr].baseArrayLayer = 0; rr[nr].layerCount = 1; nr++; }
+    if (!nr) return;
+    VkClearAttachment ca{}; ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ca.colorAttachment = 0; ca.clearValue.color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+    vkCmdClearAttachments(V.slots[g_cur_slot].cb, 1, &ca, nr, rr);
+}
 bool vk_begin_scene_impl(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &cd, const DepthDesc &ds, SyncObj *vsync, SyncObj *fsync) {
-    (void)rt;
+    (void)rt; gxm_drawring_poll();
+    static long s_tf_msaa = -1;   /* debug GXM_TRACE_MSAA=<n>: trace presents [f+n, f+n+1] where f = first present with an MSAA (scaleMode NONE) render-target scene */
+    { static const long tf = getenv("GXM_TRACE_FRAME") ? atol(getenv("GXM_TRACE_FRAME")) : -1; const long t = tf >= 0 ? tf : s_tf_msaa; if (t >= 0) g_trace = (V.frame >= (uint64_t)t && V.frame < (uint64_t)t + 2) ? 2 : 0; }   /* debug: trace only presents [N, N+1] */
     if (!V.dev) return false;
-    if (cd.width == 960 && cd.height == 544 && cd.data == 0x71400000u) g_comic_t = wide_now();
+    if (cd.width == 960 && cd.height == 544 && cd.data == 0x71400000u) { g_comic_t = wide_now(); g_comic_scene = true; }
     if (cd.data == 0x70000000u || cd.data == 0x70140000u || cd.data == 0x70280000u) { extern void gxm_debug_dump_targets(uint64_t); gxm_debug_dump_targets(V.frame); }   /* debug: dump when the final (display) scene starts */
     S = Scene();
     S.ctx = &c; S.cd = cd; S.ds = ds; S.vsync = vsync; S.fsync = fsync; S.vw = cd.width; S.vh = cd.height; S.scale = V.scale; S.scene_id = ++V.epoch;
+    {   /* round 10: the game renders some effect passes (clouds, landing dust, smoke; GXM "half-res" effects) with a 360x204 render target in 4x MSAA mode
+         * on the full 720x408 colour + depth surfaces with SCALE_NONE: each sample is one surface pixel, so its viewport (180,180,102,-102), region clip and
+         * fragment positions are in RT pixels = half the surface. Taken literally (surface pixels) the pass drew into the top-left quarter only (sky clouds
+         * only in the top-left rectangle, quarter seams, mirrored/stale top-left content on the phone). GXM_MSAA_RT=0 = old behaviour. */
+        static const bool msrt = env_flag("GXM_MSAA_RT", true);
+        if (msrt && rt && rt->ms && rt->w && rt->h && (cd.width != rt->w || cd.height != rt->h) && (cd.width == rt->w || cd.width == 2 * rt->w) && (cd.height == rt->h || cd.height == 2 * rt->h)) {
+            S.msx = (float)cd.width / (float)rt->w; S.msy = (float)cd.height / (float)rt->h;
+            {   /* round 11: how often the game is in its half-res MSAA effect mode (it switches dynamically with the effect load in view): one line per 300 presents that had any */
+                static uint64_t w0 = 0, wn = 0, wf = 0, total = 0; total++; if (!w0) w0 = V.frame + 1;
+                if (V.frame >= w0 + 300) { if (wn) GXM_LOGI("MSAA-RT effect mode: %llu scenes in %llu of the last ~300 presents (%llu total)", (unsigned long long)wn, (unsigned long long)wf, (unsigned long long)total); w0 = V.frame; wn = 0; wf = 0; }
+                static uint64_t lastf = ~0ull; wn++; if (lastf != V.frame) { lastf = V.frame; wf++; }
+            }
+            static std::unordered_set<uint64_t> seen; uint64_t k = ((uint64_t)cd.data << 32) ^ (rt->w << 16) ^ rt->h;
+            { static const char *tm = getenv("GXM_TRACE_MSAA"); if (tm && s_tf_msaa < 0) s_tf_msaa = (long)V.frame + atol(tm); }
+            if (seen.size() < 16 && seen.insert(k).second) GXM_LOGI("MSAA render target %ux%u (ms %u) on surface 0x%08x %ux%u: viewport/region clip/fragpos x%.0f,x%.0f (round 10; GXM_MSAA_RT=0 disables)", rt->w, rt->h, rt->ms, cd.data, cd.width, cd.height, S.msx, S.msy);
+        }
+    }
     S.col = get_color_img(cd);
     if (!S.col) { GXM_LOGE("cannot create color target"); return false; }
     S.sx = S.col->sx;
@@ -473,12 +627,21 @@ bool vk_begin_scene_impl(Ctx &c, const RenderTargetObj *rt, const SurfaceDesc &c
         if (S.dep) S.dfmt = S.dep->fmt;
     }
     S.dstore = (ds.flags & 4) != 0;
+    /* A scene that the backend splits into several render passes must STORE depth at the end of every piece except the last, whatever the guest's store flag says: the next
+     * piece LOADs it. With DONT_CARE a tiled GPU (Adreno) really drops the tile depth -> everything drawn after a split (translucent effects, glows) is depth-tested against garbage
+     * ("veiling": an effect covering effects that should be in front of / behind it). Desktop drivers keep the contents, so it only showed on the phone.
+     * Whether a scene splits is only known later, so: always store for the first scene seen of a (colour, depth) target pair, and for every pair that ever split. */
+    S.dforce = false; S.dkey = ((uint64_t)cd.data << 32) ^ ds.depth_data;
+    if (S.dep && !S.dstore && g_dstore_mode) {
+        if (g_dstore_mode == 2 || g_split_hist.insert(S.dkey | (1ull << 63)).second /* first sight */ || g_split_hist.count(S.dkey)) S.dforce = true;
+    }
     if (g_cur_slot < 0) vkc_acquire_slot();
     /* GXM: BeginScene resets viewport and region clip to the full surface */
     c.viewport_set = false; c.rc_mode = GXM_REGION_NONE;
     begin_pass(false);
     S.active = true; c.in_scene = true; g_prof.scenes++;
-    TRACE("BeginScene %llu target 0x%08x %ux%u fmt=0x%x img=%ux%u depth=%d zdata=0x%08x sdata=0x%08x dfmt=0x%x flags=%x", (unsigned long long)S.scene_id, cd.data, cd.width, cd.height, cd.format, S.col->w, S.col->h, ds.valid, ds.depth_data, ds.stencil_data, ds.format, ds.flags);
+    wide_black_wings();
+    TRACE("ctx %p BeginScene %llu target 0x%08x %ux%u fmt=0x%x img=%ux%u depth=%d zdata=0x%08x sdata=0x%08x dfmt=0x%x flags=%x", (void *)&c, (unsigned long long)S.scene_id, cd.data, cd.width, cd.height, cd.format, S.col->w, S.col->h, ds.valid, ds.depth_data, ds.stencil_data, ds.format, ds.flags);
     return true;
 }
 
@@ -487,6 +650,13 @@ static int wb_mode() { static int m = [] { const char *e = getenv("GXM_WRITEBACK
 static bool wb_supported(RImg *r) {
     if (r->gtype != 0) return false;   /* only LINEAR surfaces */
     switch (r->fmt) { case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R32_SFLOAT: return true; default: return false; }
+}
+static void note_split_depth() {   /* called right before a mid-scene piece ends: this scene splits, so its depth must be stored from now on */
+    if (!S.dep || S.dstore) return;
+    if (!S.dforce) {
+        g_prof.dlost++; static int n = 0; if (n++ < 8) GXM_LOGW("scene %llu (target 0x%08x) split with a DONT_CARE depth store: depth lost for this piece, forcing STORE for this target from now on", (unsigned long long)S.scene_id, S.cd.data);
+    }
+    g_split_hist.insert(S.dkey); S.dforce = true;
 }
 static void end_pass_and_submit(std::vector<Notification> &&notifs, bool final_scene) {
     Slot &sl = V.slots[g_cur_slot];
@@ -548,9 +718,37 @@ static void end_pass_and_submit(std::vector<Notification> &&notifs, bool final_s
 }
 
 static bool is_display_target();
+static bool wide_trace_on();
+static float hud_off();
 void vk_end_scene(Ctx &c, const Notif &vn, const Notif &fn) {
     std::lock_guard<std::recursive_mutex> lk(g_be_mu);
-    if (S.active && g_wide_aspect > 0.0f && S.sx != S.scale && is_display_target()) g_wide_ui_full = (S.tm_seen && !S.cap_seen && !wide_ui_screen()) ? 1 : 0;   /* touch mapping: 3D screen vs centred-16:9 UI screen */
+    if (S.active && g_wide_aspect > 0.0f && S.sx != S.scale && is_display_target()) {
+        g_wide_ui_full = (S.tm_seen && !S.cap_seen && !wide_ui_screen()) ? 1 : 0;   /* touch mapping: 3D screen vs centred-16:9 UI screen */
+        if (g_wide_latch2) {
+            if (S.cd.data != g_live_disp) {
+                if (g_live_disp) {
+                    if (!g_frame_live_ok) g_wide_live = 0;
+                    else if (++g_wide_live >= WIDE_LIVE_FRAMES && g_latch_release && wide_ui_screen()) {
+                        g_cap_t = g_comic_t = -1e9;
+                        if (wide_trace_on()) GXM_LOGI("wide latch: UI-screen hold released after %d live 3D frames", g_wide_live);
+                    }
+                }
+                g_live_disp = S.cd.data; g_frame_live_ok = true;
+            }
+            if (S.cap_seen || g_comic_scene || (!S.tm_seen && !(S.cd.data == g_dlg_disp && g_dlg_tmbg))) g_frame_live_ok = false;
+        } else {
+            const bool live = S.tm_seen && !S.cap_seen && !g_comic_scene;
+            if (!live) g_wide_live = 0;
+            else if (++g_wide_live >= 1 && g_latch_release && wide_ui_screen()) {
+                g_cap_t = g_comic_t = -1e9;
+                if (wide_trace_on()) GXM_LOGI("wide latch: UI-screen hold released after %d live 3D frames", g_wide_live);
+            }
+        }
+        if (wide_trace_on()) { static int lastst = -1; int st = (S.tm_seen ? 1 : 0) | (S.cap_seen ? 2 : 0) | (g_comic_scene ? 4 : 0) | (wide_ui_screen() ? 8 : 0); if (st != lastst) { lastst = st; GXM_LOGI("wide latch state: tm=%d cap=%d comic=%d latched=%d", st & 1, (st >> 1) & 1, (st >> 2) & 1, (st >> 3) & 1); } }
+        g_comic_scene = false;
+    }
+    if (S.active && S.sx != S.scale && bars_trace_on()) GXM_LOGI("bars: end f%llu s%llu tgt 0x%08x disp=%d draws %u full %u box %u tm=%d cap=%d ui=%d", (unsigned long long)V.frame, (unsigned long long)S.scene_id, S.cd.data, (int)is_display_target(), g_bt_n, g_bt_full, g_bt_box, (int)S.tm_seen, (int)S.cap_seen, (int)wide_ui_screen());
+    g_bt_n = g_bt_full = g_bt_box = 0;
     if (!S.active) return; uint64_t t0 = rt_time_us(); struct E { uint64_t t0; ~E() { g_prof.end_us += rt_time_us() - t0; } } eg{ t0 };
     std::vector<Notification> n;
     if (vn.address) n.push_back({ vn.address, vn.value });
@@ -565,6 +763,7 @@ void vk_midscene_flush(Ctx &c, const Notif &vn) {
     (void)c;
     if (!S.active) return;
     std::vector<Notification> n; if (vn.address) n.push_back({ vn.address, vn.value });
+    note_split_depth();
     end_pass_and_submit(std::move(n), false);
     S.col->valid = true; if (S.dep) S.dep->valid = true;
     vkc_acquire_slot();
@@ -574,6 +773,7 @@ void vk_midscene_flush(Ctx &c, const Notif &vn) {
 static void split_scene(const Scene::Rc *area = nullptr) {
     g_prof.split++;
     GXM_LOGD("scene split");
+    note_split_depth();
     end_pass_and_submit({}, false);
     S.col->valid = true; if (S.dep) S.dep->valid = true;
     vkc_acquire_slot();
@@ -956,7 +1156,7 @@ static VkCompareOp cop(uint32_t f) {
     return t[f & 7];
 }
 
-static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
+static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch, bool dsb = false) {
     VertexProgram *vp = c.vp; FragmentProgram *fp = c.fp; Program *vprog = vp->prog;
     const bool has_depth = S.dep != nullptr;
     VkPrimitiveTopology topo = prim == GXM_PRIM_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : prim == GXM_PRIM_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
@@ -977,7 +1177,8 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
     k.w[3] = (uint64_t)S.cfmt | ((uint64_t)(has_depth ? S.dfmt : 0) << 16) | ((uint64_t)S.has_stencil << 32);
     k.w[4] = (uint64_t)topo | ((uint64_t)pm << 8) | ((uint64_t)cull << 12) | ((uint64_t)dfunc << 16) | ((uint64_t)dwrite << 20) | ((uint64_t)has_depth << 21);
     k.w[5] = (uint64_t)((st.func >> 25) & 7) | ((uint64_t)(st.fail & 7) << 3) | ((uint64_t)(st.zfail & 7) << 6) | ((uint64_t)(st.zpass & 7) << 9);
-    k.w[6] = (uint64_t)blend_on | ((uint64_t)bl.color_func << 1) | ((uint64_t)bl.alpha_func << 4) | ((uint64_t)bl.color_src << 7) | ((uint64_t)bl.color_dst << 11) | ((uint64_t)bl.alpha_src << 15) | ((uint64_t)bl.alpha_dst << 19) | ((uint64_t)vk_mask << 23) | ((uint64_t)fetch << 31) | ((uint64_t)S.fbf << 32);
+    k.w[6] = (uint64_t)blend_on | ((uint64_t)bl.color_func << 1) | ((uint64_t)bl.alpha_func << 4) | ((uint64_t)bl.color_src << 7) | ((uint64_t)bl.color_dst << 11) | ((uint64_t)bl.alpha_src << 15) | ((uint64_t)bl.alpha_dst << 19) | ((uint64_t)vk_mask << 23) | ((uint64_t)fetch << 31) | ((uint64_t)S.fbf << 32) | ((uint64_t)dsb << 33);
+    if (dsb) k.w[1] = (uint64_t)(uintptr_t)fp->prog->dsb_module;
     if (g_pipe_async || !s_pending.empty()) {   /* collect pipelines finished by the worker thread */
         std::vector<PipeJob *> done; { std::lock_guard<std::mutex> lk(s_pj_mu); done.swap(s_pj_ready); }
         for (PipeJob *j : done) { s_pipes[j->key] = j->result; s_pending.erase(j->key); g_prof.pipes++; V.pipe_count++; delete j; }
@@ -990,7 +1191,7 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
 
     VkPipelineShaderStageCreateInfo stg[2]{}; uint32_t ns = 0;
     stg[ns].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; stg[ns].stage = VK_SHADER_STAGE_VERTEX_BIT; stg[ns].module = vprog->module; stg[ns].pName = "main"; ns++;
-    if (fp_on) { stg[ns].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; stg[ns].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stg[ns].module = fp->prog->module; stg[ns].pName = "main"; ns++; }
+    if (fp_on) { stg[ns].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; stg[ns].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stg[ns].module = dsb ? fp->prog->dsb_module : fp->prog->module; stg[ns].pName = "main"; ns++; }
     VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO }; vi.vertexBindingDescriptionCount = (uint32_t)vp->binds.size(); vi.pVertexBindingDescriptions = vp->binds.data();
     vi.vertexAttributeDescriptionCount = (uint32_t)vp->attrs.size(); vi.pVertexAttributeDescriptions = vp->attrs.data();
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO }; ia.topology = topo;
@@ -1006,6 +1207,7 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
         VkStencilOpState so{}; so.failOp = sop(st.fail); so.depthFailOp = sop(st.zfail); so.passOp = sop(st.zpass); so.compareOp = cop((st.func >> 25) & 7);
         ds.front = ds.back = so;
     }
+    if (S.fbf && V.fbf_mode == 1 && has_depth) ds.flags = ((V.roaa_ds & 1) ? 0x1u : 0u) | ((V.roaa_ds & 2) ? 0x2u : 0u);   /* VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_{DEPTH,STENCIL}_ACCESS_BIT_EXT: required for every pipeline in such a subpass */
     VkPipelineColorBlendAttachmentState ba{}; ba.colorWriteMask = vk_mask;
     if (blend_on) {
         ba.blendEnable = VK_TRUE;
@@ -1013,8 +1215,15 @@ static VkPipeline get_pipeline(Ctx &c, uint32_t prim, bool fp_on, bool fetch) {
         ba.srcColorBlendFactor = cf ? bf(bl.color_src) : VK_BLEND_FACTOR_ONE; ba.dstColorBlendFactor = cf ? bf(bl.color_dst) : VK_BLEND_FACTOR_ZERO; ba.colorBlendOp = cf ? bo(bl.color_func) : VK_BLEND_OP_ADD;
         ba.srcAlphaBlendFactor = af ? bf(bl.alpha_src) : VK_BLEND_FACTOR_ONE; ba.dstAlphaBlendFactor = af ? bf(bl.alpha_dst) : VK_BLEND_FACTOR_ZERO; ba.alphaBlendOp = af ? bo(bl.alpha_func) : VK_BLEND_OP_ADD;
     }
+    if (dsb) {   /* round 12: dst' = colour0 + colour1 * dst (per channel) = the affine programmable blend */
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; ba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR; ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC1_ALPHA; ba.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO }; cb.attachmentCount = 1; cb.pAttachments = &ba;
-    if (fetch && V.fbf_mode == 1) cb.flags = 0x1u;   /* VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT */
+    /* path A: EVERY pipeline used in a subpass created with RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS must carry the blend-state flag (VUID 06484), not only the fetch ones: ordinary blended draws in an fb-fetch pass
+     * (translucent effects after the first programmable-blend draw of the target) otherwise run unordered on Adreno -> wrong blends / veiling / blocky tiles */
+    { static const bool all = !getenv("GXM_FBF_FLAG_ALL") || atoi(getenv("GXM_FBF_FLAG_ALL")) != 0; if ((fetch || (all && S.fbf)) && V.fbf_mode == 1) cb.flags = 0x1u; }   /* GXM_FBF_FLAG_ALL=0: old behaviour (A/B on the phone) */   /* VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT */
     VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     VkPipelineDynamicStateCreateInfo dy{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO }; dy.dynamicStateCount = 6; dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo gi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO }; gi.stageCount = ns; gi.pStages = stg; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vs;
@@ -1130,12 +1339,95 @@ int vk_draw(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_data, uint32_
 struct XMap { float off, sc; bool hud; bool wing = false; float wf = 1.0f; float ysc = 0.0f, yoff = 0.0f; };   /* ysc == 0: stock y scale (S.scale), no y offset; narrow aspects: uniform HUD scale + vertical centring */   /* wing: world marker that leaves the centred 16:9 box (see draw_xmap); wf = box width / target width */
 static const uint64_t VS_TONEMAP = 0xe5aa3cdf922652a1ull, VS_PASS2D = 0xe6320a8bffb45df9ull, VS_SOLID2D = 0x4c70da01ff8c06e5ull, VS_COMIC_MASK = 0xccee2e954eaa0443ull,
                       VS_UI = 0x3c6cd0628bed6aabull, VS_UI_SKIN = 0xb7be69ad6e4de3c0ull, VS_PRIM = 0x79b3e2da7bfaadb3ull;
-static const bool g_wide_noanchor = getenv("GR_HUD_CENTER") != nullptr;   /* debug/option: keep every HUD piece centred */
-static const bool g_wide_wingtest = getenv("GR_HUD_WINGTEST") != nullptr;   /* debug: route every measurable HUD piece through the wing path (must look identical to the centred box path) */
-static const bool g_wide_nowing = getenv("GR_HUD_NOWING") != nullptr;   /* debug: do not render HUD pieces that leave the 16:9 box (world markers) into the wings */
-static const uint64_t FS_SOLID = 0x3f03aeec18dc9d27ull;
+static bool g_wide_noanchor = getenv("GR_HUD_CENTER") != nullptr;   /* debug/option: keep every HUD piece centred */
+static bool g_wide_wingtest = getenv("GR_HUD_WINGTEST") != nullptr;   /* debug: route every measurable HUD piece through the wing path (must look identical to the centred box path) */
+static bool g_wide_nowing = getenv("GR_HUD_NOWING") != nullptr;   /* debug: do not render HUD pieces that leave the 16:9 box (world markers) into the wings */
+/* round 7 (meta/widescreen_status.md section 13): GR_HUD_COMIC_STRICT: flat-colour (FS_SOLID) and blended big quads go full width only when they really are full-screen fades / dims (comic panel borders and
+ * comic art layers stay in the 16:9 box); GR_HUD_PROMPT_EDGE: the bottom answer bubbles (No / Yes: bubble + label + paw) move to the screen edges as one cluster; GR_HUD_WIDE_BAND: full-box-width gameplay text bands span the screen */
+static bool g_hud_comic_strict = true, g_hud_prompt_edge = true, g_hud_wide_band = true;
+/* fb19 GR_WIDE_POPUP_LATCH (R2): a popup's bottom pills (Close / Back / Yes / No ...) slide in and out (and shrink) in 16:9 NDC; the fixed thresholds of the edge rules (x1 <= 1.03, w >= 0.30, y1 <= -0.55,
+ * game <-> UI-screen flips mid fade-out) dropped a pill piece by piece to the centred box mid-slide. Sticky latch per side: once a pill is seen, every piece inside its (last known) rect +-0.30 keeps that edge
+ * (right: off 2x, left: off 0) while the pill is refreshed within 0.5 s, and the detection bounds are relaxed while latched; the first sighting accepts pills that are still partly outside the box. */
+static bool g_wide_popup_latch = true;
+struct PopLatch { double t = -1e9; float r[4] = { 0, 0, 0, 0 }; uint64_t frame = ~0ull; };
+static PopLatch g_pl[2];   /* 0 right, 1 left */
+static bool g_wide_touchfx = true;   /* GR_WIDE_TOUCHFX (fb s25_20 item 8) */
+static bool g_wide_pawfix = true, g_wide_popslide = true;   /* GR_WIDE_PAWFIX / GR_WIDE_POPSLIDE (fb s25_20 items 2 / 3) */
+static std::unordered_map<uint64_t, int8_t> g_paw_mem;   /* hud_key of pill paws -> side */
+/* round 8 (section 14) GR_HUD_DIALOG_EDGE: Kaiwa dialogue (ComicDemo mask scenes + the widened capture blitted as background in the same display frame) bottom-right "Continue" pill: the pill and every piece
+ * inside it (label, paw, tail) move to the right screen edge. Display frame = all scenes into one display buffer (Kaiwa: capture blit scene, then portrait / dialogue scenes, same buffer); ComicDemo pages never blit
+ * the capture (black wings) and tutorial cards have no mask scene, so both stay as they are. The pill rect is carried over from the previous frame so the draw order inside a frame does not matter. */
+static bool g_hud_dialog_edge = true;
+static bool g_dlg_capbg = false, g_dlg_pill_now = false, g_dlg_pill_prev = false; static float g_dlg_pill[4] = { 0, 0, 0, 0 };
+static bool g_dlg_bpill_now = false, g_dlg_bpill_prev = false; static float g_dlg_bpill[4] = { 0, 0, 0, 0 };   /* GR_HUD_DIALOG_BACK: bottom-left "Back" pill, same scheme */
+static void dlg_frame_track() { if (S.cd.data != g_dlg_disp) { g_dlg_disp = S.cd.data; g_dlg_capbg = false; g_dlg_tmbg = false; g_dlg_brightbg = false; g_dlg_pill_prev = g_dlg_pill_now; g_dlg_pill_now = false; g_dlg_bpill_prev = g_dlg_bpill_now; g_dlg_bpill_now = false; } }
+/* GR_TOUCH_EDGE_REMAP: shifted pill clusters, read by runtime/input (edge_remap.h). slot 0 prompt-left, 1 prompt-right, 2 dialog Continue, 3 dialog Back; rect = ORIGINAL NDC extent, shift in box widths (+ right). */
+struct EdgePill { double t = -1e9; float x0 = 0, x1 = 0, y0 = 0, y1 = 0, shift = 0; };
+static EdgePill g_edge_pill[4]; static std::mutex g_edge_pill_mx;
+static void edge_pill_note(int slot, bool unite, float x0, float x1, float y0, float y1) {
+    const float off = hud_off(), bw = (float)S.col->w - 2.0f * off; if (bw <= 1.0f) return;
+    if (g_wide_popup_latch && (x0 >= 1.0f || x1 <= -1.0f || y1 <= -1.0f)) return;   /* a sliding pill that is not on screen is not a touch target */
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(g_edge_pill_mx);
+    EdgePill &e = g_edge_pill[slot];
+    if (unite && now - e.t < 0.1) { e.x0 = std::min(e.x0, x0); e.x1 = std::max(e.x1, x1); e.y0 = std::min(e.y0, y0); e.y1 = std::max(e.y1, y1); }
+    else { e.x0 = x0; e.x1 = x1; e.y0 = y0; e.y1 = y1; }
+    e.t = now; e.shift = ((slot == 0 || slot == 3) ? -off : off) / bw;
+}
+extern "C" int gxm_hud_edge_pills(float *out) {   /* up to 4 clusters refreshed within 0.25 s, 6 floats each: slot, x0, x1, y0, y1, shift */
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(g_edge_pill_mx); int n = 0;
+    for (int i = 0; i < 4; i++) { const EdgePill &e = g_edge_pill[i]; if (now - e.t > 0.25) continue; float *o = out + 6 * n++; o[0] = (float)i; o[1] = e.x0; o[2] = e.x1; o[3] = e.y0; o[4] = e.y1; o[5] = e.shift; }
+    return n;
+}
+static bool g_wide_menu_edge = true;   /* GR_WIDE_MENU_EDGE (default 1, section 17) */
+static bool g_hud_br = true;   /* bottom-right corner cluster ("Auto-saving" text + spiral) anchors right; GR_HUD_BOTTOM_RIGHT=0 = old rule (read in gxm_env_reload) */
+/* Android sets the gr_settings.txt env vars after this library is loaded, so the file-scope getenv() values above are re-read once at GPU init (before any draw). */
+/* round 9: GXM_FBF_SPLIT=1: no in-pass fb-fetch barriers; before an fb_fetch draw whose rectangle overlaps anything drawn earlier in the current render pass, the pass is
+ * ended and a new one begins with LOAD (the external dependency carries COLOR_ATTACHMENT_WRITE -> INPUT_ATTACHMENT_READ). =2: coalesce: only split when a NON-fetch draw
+ * wrote since the pass began (cheaper; overlapping consecutive fetch draws then rely on rasterization order = path A only). 0 = off (default). */
+int g_fbf_split_mode = 0;
+void gxm_env_reload() {
+    g_dstore_mode = getenv("GXM_DEPTH_STORE") ? atoi(getenv("GXM_DEPTH_STORE")) : 1;
+    g_vislog = getenv("GXM_VISLOG") != nullptr; g_visforce = getenv("GXM_VIS_FORCE") != nullptr;
+    g_vis_hold = getenv("GXM_VIS_HOLD") ? atoi(getenv("GXM_VIS_HOLD")) : 2;
+    g_no_ub_extent = getenv("GXM_NO_UB_EXTENT") != nullptr; g_depth_direct = !getenv("GXM_DEPTH_COPY");
+    g_dring_on = getenv("GXM_DRAWRING") != nullptr;
+    g_expo_wb = !getenv("GXM_EXPOSURE_WB") || atoi(getenv("GXM_EXPOSURE_WB")) != 0;
+    g_wide_noanchor = getenv("GR_HUD_CENTER") != nullptr; g_wide_wingtest = getenv("GR_HUD_WINGTEST") != nullptr; g_wide_nowing = getenv("GR_HUD_NOWING") != nullptr;
+    g_fbf_extdep = env_flag("GXM_FBF_EXTDEP", true);
+    g_fbf_split_mode = getenv("GXM_FBF_SPLIT") ? atoi(getenv("GXM_FBF_SPLIT")) : 0;
+    if (g_fbf_split_mode) g_fbf_extdep = true;   /* split passes rely on the external dependency making the previous pass's colour visible to INPUT_ATTACHMENT_READ */
+    g_latch_release = env_flag("GR_HUD_LATCH_RELEASE", true); g_hud_br = env_flag("GR_HUD_BOTTOM_RIGHT", true);
+    g_hud_comic_strict = env_flag("GR_HUD_COMIC_STRICT", true); g_hud_prompt_edge = env_flag("GR_HUD_PROMPT_EDGE", true); g_hud_wide_band = env_flag("GR_HUD_WIDE_BAND", true);
+    g_hud_dialog_edge = env_flag("GR_HUD_DIALOG_EDGE", true);
+    g_wide_overlay = env_flag("GR_WIDE_OVERLAY", true); g_wide_backdrop = env_flag("GR_WIDE_BACKDROP", true); g_wide_latch2 = env_flag("GR_WIDE_LATCH2", true);
+    g_wide_mapfill = env_flag("GR_WIDE_MAPFILL", true); g_wide_blackwings = env_flag("GR_WIDE_BLACKWINGS", true); g_wide_blackwings2 = env_flag("GR_WIDE_BLACKWINGS2", true); g_wide_fsquad = env_flag("GR_WIDE_FSQUAD", true); g_wide_cappanel = env_flag("GR_WIDE_CAPPANEL", true); g_wide_introcard = env_flag("GR_WIDE_INTROCARD", true); g_hud_dialog_back = env_flag("GR_HUD_DIALOG_BACK", true); g_wide_popup_latch = env_flag("GR_WIDE_POPUP_LATCH", true); g_wide_pawfix = env_flag("GR_WIDE_PAWFIX", true); g_wide_popslide = env_flag("GR_WIDE_POPSLIDE", true); g_wide_touchfx = env_flag("GR_WIDE_TOUCHFX", true);
+    g_wide_menu_edge = env_flag("GR_WIDE_MENU_EDGE", true);
+    g_wide_camplane = env_flag("GR_WIDE_CAMPLANE", true); g_wide_blackwings3 = env_flag("GR_WIDE_BLACKWINGS3", true); g_wide_boxcover = env_flag("GR_WIDE_BOXCOVER", true);   /* section 21 */
+}
+static const uint64_t FS_SOLID = 0x3f03aeec18dc9d27ull, FS_FONT = 0xe6c25c1ae138ba3cull;
+static bool is_fragpos_fs(uint64_t h) {
+    switch (h) {
+    case 0x0373011fffc213ccull: case 0x06eb5a929adfe299ull: case 0x216c7842dbab7738ull: case 0x25ff3f3f439935ffull:
+    case 0x28585186379f4aecull: case 0x3a504cf819e21a21ull: case 0x6c5c8d9eadca7756ull: case 0x844222325bacff23ull:
+    case 0xc2058ce235c95870ull: case 0xcd885c2b7bfb7458ull: case 0xd893e9b5b3dc8142ull: case 0xe52085a9dec9ecafull:
+    case 0xe5c8b47aae88b1fcull: case 0xea6aec8f4a5732fdull: return true;
+    default: return false;
+    }
+}
 /* GXM_WIDE_TRACE=<seconds>: log widescreen draw classification after that many seconds (log clock) */
 static bool wide_trace_on() { static const char *e = getenv("GXM_WIDE_TRACE"); return e && rt_time_us() / 1000000.0 >= atof(e); }
+/* GR_WIDE_TOUCHFX (fb s25_20 item 8): the touch-feedback sparkle is drawn at the 16:9-space touch position; gr_touch_real (input.c) gives the real finger (screen fraction) */
+extern "C" int gr_touch_real(float *fx, float *fy) __attribute__((weak));   /* absent in the gxm test exe */
+static bool touchfx_trace_on() { static const bool e = getenv("GXM_TOUCHFX_TRACE") != nullptr; return e; }
+static bool touchfx_live(float f[2]) {   /* finger down, or lifted < 0.6 s ago (the sparkle fades out) */
+    static float lx = 0, ly = 0; static double lt = -10;
+    float x, y; const double t = rt_time_us() / 1000000.0;
+    if (gr_touch_real && gr_touch_real(&x, &y)) { lx = x; ly = y; lt = t; }
+    if (t - lt > 0.6) return false;
+    f[0] = lx; f[1] = ly; return true;
+}
 /* HUD scale: the guest 720x408 HUD box is S.scale host pixels per pixel (wider-than-16:9 targets: centred in the wings); narrower than 16:9 the box is scaled uniformly to the target width and centred vertically */
 static float hud_scale() { return vkc_aspect_narrow() ? (float)S.col->w / (float)S.vw : S.scale; }
 static float hud_off() { return floorf(((float)S.col->w - ceilf(S.vw * hud_scale())) * 0.5f); }
@@ -1144,15 +1436,17 @@ static bool is_display_target() { return S.col->is_display || S.cd.data == 0x700
 static const uint64_t VS_COMPOSITE = 0x38573302be6c4956ull;   /* i_f4PositionTexcoord full-screen post-process quad */
 /* Everything drawn on the display target is HUD (16:9, native aspect, not stretched) except the full-screen 3D composite / post-process, flat-colour fades and the blit of a captured frame. */
 static bool is_hud_draw(const Ctx &c, Program *vprog, Program *fprog, bool fp_on) {
+    g_capdraw = false;
     if (!is_display_target()) return false;
-    if (vprog->hash == VS_TONEMAP) { S.tm_seen = true; return false; }
+    dlg_frame_track();
+    if (vprog->hash == VS_TONEMAP) { S.tm_seen = true; g_dlg_tmbg = true; return false; }
     if (vprog->hash == VS_COMPOSITE) return false;
-    if (fp_on && fprog->hash == FS_SOLID) return false;   /* flat colour quads (screen fades, wipes) must cover the whole screen */
+    if (fp_on && fprog->hash == FS_SOLID && !g_hud_comic_strict) return false;   /* flat colour quads (screen fades, wipes) must cover the whole screen (strict: decided by extent in draw_xmap) */
     if (fp_on) {   /* the blit of a (widened) captured frame is a full-screen image; sprites, fonts, movie frames are HUD */
         for (int i = 0; i < 16; i++) {
             if (!((fprog->tex_used >> i) & 1) || !c.ftex_set[i]) continue;
             TexInfo t; tex_parse(c.ftex[i], t); uint32_t a, b;
-            if (t.data && !t.cube) { RImg *r = find_rt(t.data, &a, &b); if (r && r != S.col && r->sx != r->sy) { S.cap_seen = true; g_cap_t = wide_now(); return false; } }
+            if (t.data && !t.cube) { RImg *r = find_rt(t.data, &a, &b); if (r && r != S.col && r->sx != r->sy) { S.cap_seen = true; g_cap_t = wide_now(); g_dlg_capbg = true; g_capdraw = true; return false; } }
         }
     }
     return true;
@@ -1204,11 +1498,22 @@ static bool quad_extent(const Ctx &c, VertexProgram *vp, Program *vprog, uint32_
     }
     *xmin_o = xmin; *xmax_o = xmax; if (ymin_o) *ymin_o = ymin; if (ymax_o) *ymax_o = ymax; return true;
 }
-static int anchor_class(float xmin, float xmax, float ymin, float ymax, uint64_t vsh) {
+static bool g_anc_pill_hit = false;   /* set by anchor_class: the draw it just classified is a bottom-band pill piece */
+static int anchor_class(float xmin, float xmax, float ymin, float ymax, uint64_t vsh, bool font) {
     /* Only the corner clusters of the 16:9 HUD belong to the screen edges: top-left (gravity gauge ring / arc / HP bar and their frames, together as one unit) and top-right (counters), plus pieces hugging the
      * very edge. Everything else (world markers, lock-on rings, menus, bubbles inside the box) stays in the centred box where the 16:9-projecting guest patch puts it, so it stays on its world target. */
     float w = xmax - xmin;
-    int k = w > 1.2f ? 0 : ((xmax <= -0.50f && ymin >= -0.55f) || xmax <= -0.78f) ? -1 : ((xmin >= 0.50f && ymin >= 0.50f) || xmin >= 0.78f) ? 1 : 0;
+    /* bottom-right corner (g_hud_br): the "Auto-saving" popup = text quad x 0.63..0.85, y -0.70..-0.58 + spiral x >= 0.9; before, only the spiral (xmin >= 0.78) moved to the edge, the text stayed in the box */
+    int k = w > 1.2f ? 0
+          : (!font && ((xmax <= -0.50f && ymin >= -0.55f) || xmax <= -0.78f)) ? -1
+          : ((!font && ((xmin >= 0.50f && ymin >= 0.50f) || xmin >= 0.78f)) || (g_hud_br && xmin >= 0.50f && ymax <= -0.45f)) ? 1
+          : 0;
+    /* g_hud_prompt_edge: bottom answer bubbles ("No" x -0.94..-0.34 / "Yes" x 0.33..0.94, y -0.90..-0.67; tail, label and paw icon are separate draws inside them): every piece of the bottom band whose centre is
+     * left / right of +-0.25 goes to that edge, so bubble, tail, label and paw move together (before: only the paws (xmax <= -0.78 / xmin >= 0.78) and the "Yes" label (bottom-right rule) moved, out of their bubbles).
+     * Centred subtitles straddle 0 and stay; the "Auto-saving..." popup (y -0.70..-0.58, x >= 0.63) keeps +1. */
+    if (k == 0 && g_hud_prompt_edge && w <= 1.2f && ymax <= -0.55f && xmin >= -1.03f && xmax <= 1.03f) {   /* a piece leaving the box is a world marker (wing path), never a bubble */ const float cx = 0.5f * (xmin + xmax); k = cx <= -0.25f ? -1 : cx >= 0.25f ? 1 : 0; }
+    g_anc_pill_hit = false;
+    if (k != 0 && g_hud_prompt_edge && ymax <= -0.55f && w <= 1.2f && xmin >= -1.03f && xmax <= 1.03f) { edge_pill_note(k < 0 ? 0 : 1, true, xmin, xmax, ymin, ymax); g_anc_pill_hit = true; }
     if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide anchor: vs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] -> %d", (unsigned long long)vsh, xmin, xmax, ymin, ymax, k); }
     return k;
 }
@@ -1238,48 +1543,223 @@ static bool camera_projected_ui(const Ctx &c, Program *vprog) {
     if (wide_trace_on()) { static int n = 0; if (n++ < 300) GXM_LOGI("wide perspective ui: vs=%016llx row ratio %.4f (camera %.4f, 16:9 %.4f) -> %s", (unsigned long long)vprog->hash, r, 1.0f / A, 9.0f / 16.0f, cam && !std16 ? "full width" : "box"); }
     return cam && !std16;
 }
+/* FS_SOLID colour of a VS_UI draw = vertex colour (i_f4Color1 of the first indexed vertex) x tint (vertex default UB words 16..19, after the MVP); false when not readable */
+static bool solid_color(const Ctx &c, Program *vprog, VertexProgram *vp, uint32_t idxfmt, uint32_t index_data, float rgba[4]) {
+    if (vprog->hash != VS_UI || !index_data) return false;
+    uint32_t loc = ~0u; for (auto &a : vprog->attrs) if (a.name == "i_f4Color1") loc = a.location;
+    const VkVertexInputAttributeDescription *at = nullptr; for (auto &a : vp->attrs) if (a.location == loc) at = &a;
+    if (!at) return false;
+    uint32_t stride = 0; for (auto &b : vp->binds) if (b.binding == at->binding) stride = b.stride;
+    uint32_t sp = c.streams[at->binding]; if (!stride || !sp) return false;
+    const uint8_t *ip = H(index_data); uint32_t v = idxfmt == GXM_INDEX_U32 ? ((const uint32_t *)ip)[0] : ((const uint16_t *)ip)[0];
+    const uint8_t *q = H(sp) + (uint64_t)v * stride + at->offset;
+    if (at->format == VK_FORMAT_R32G32B32A32_SFLOAT) memcpy(rgba, q, 16);
+    else if (at->format == VK_FORMAT_R8G8B8A8_UNORM) for (int i = 0; i < 4; i++) rgba[i] = q[i] / 255.0f;
+    else return false;
+    uint32_t gp = c.ub[0][GXM_DEFAULT_UB];
+    if (gp && vprog->default_words >= 20) { float t[4]; memcpy(t, H(gp) + 64, 16); for (int i = 0; i < 4; i++) rgba[i] *= t[i]; }
+    for (int i = 0; i < 4; i++) if (!(rgba[i] == rgba[i])) return false;
+    return true;
+}
+static XMap draw_xmap_(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, VertexProgram *vp, uint32_t idxfmt, uint32_t index_data, uint32_t count);
+static bool g_menu_drop = false;   /* GR_WIDE_MENU_EDGE: the current draw is menu frame art that is not drawn (set by draw_xmap_, consumed in vk_draw_impl) */
 static XMap draw_xmap(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, VertexProgram *vp, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    g_menu_drop = false;
+    XMap m = draw_xmap_(c, vprog, fprog, fp_on, vp, idxfmt, index_data, count);
+    if (S.sx != S.scale) { g_bt_n++; if (m.hud && !m.wing) g_bt_box++; else g_bt_full++; }   /* GXM_BARS_TRACE counters */
+    {   /* debug GXM_FONT_TRACE=<t0>,<t1>: every font-atlas / UI draw on the display target with frame number, extent and mapping (text-position analysis, section 16 item 4) */
+        static double ft0 = -1, ft1 = -1; static bool fi = false; if (!fi) { fi = true; if (const char *e = getenv("GXM_FONT_TRACE")) sscanf(e, "%lf,%lf", &ft0, &ft1); }
+        const double tn = wide_now();
+        if (ft0 >= 0 && tn >= ft0 && tn < ft1 && S.sx != S.scale && is_display_target() && (vprog->hash == VS_UI || vprog->hash == VS_UI_SKIN)) {
+            float x0 = 0, x1 = 0, y0 = 0, y1 = 0; bool me = quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1);
+            GXM_LOGI("ftrace: f%llu s%llu disp 0x%08x fs=%016llx n=%u ext=%d x[%.3f %.3f] y[%.3f %.3f] off=%.0f hud=%d tm=%d cap=%d ui=%d", (unsigned long long)V.frame, (unsigned long long)S.scene_id, S.cd.data,
+                     (unsigned long long)(fp_on ? fprog->hash : 0), count, (int)me, x0, x1, y0, y1, m.off, (int)m.hud, (int)S.tm_seen, (int)S.cap_seen, (int)wide_ui_screen());
+        }
+    }
+    return m;
+}
+static XMap draw_xmap_(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, VertexProgram *vp, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
     const FragmentProgram *fpo = c.fp;
     if (S.sx == S.scale) return { 0.0f, S.scale, false };
     if (is_hud_draw(c, vprog, fprog, fp_on)) {
         const bool narrow = vkc_aspect_narrow(), game = S.tm_seen && !S.cap_seen && !g_wide_noanchor && !wide_ui_screen();
-        if (game && camera_projected_ui(c, vprog)) return { 0.0f, S.sx, false };
+        if (game && camera_projected_ui(c, vprog)) {
+            float bx0, bx1, by0, by1;
+            const bool no_tex = !fp_on || !(fprog->tex_used) || fprog->hash == FS_SOLID;
+            if (g_wide_backdrop && !narrow && no_tex && count <= 6 && quad_extent(c, vp, vprog, idxfmt, index_data, count, &bx0, &bx1, &by0, &by1) &&
+                by1 - by0 >= 1.95f && bx1 - bx0 >= 1.90f * (S.scale / S.sx)) {
+                if (wide_trace_on()) { static int n = 0; if (n++ < 100) GXM_LOGI("wide backdrop: vs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] wf=%.3f", (unsigned long long)vprog->hash, bx0, bx1, by0, by1, S.sx / S.scale); }
+                return { 0.0f, S.sx, false, true, S.sx / S.scale };   /* 16:9 backdrop shrunk by wide camera -> stretch clip X back to full width */
+            }
+            return { 0.0f, S.sx, false };
+        }
         const float hs = hud_scale(), yo = hud_yoff();
-        float off = hud_off(), x0, x1, y0 = 0, y1 = 0; bool measured = false;
+        float off = hud_off(), x0, x1, y0 = 0, y1 = 0; bool measured = false, exact_ext = false;
         const uint64_t key = game && !narrow ? hud_key(c, vprog, fprog, fp_on, count) : 0;
         bool have_ext = quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1);
         const bool plain = vprog->hash != VS_PRIM;   /* exact extent (skinned UI: bones applied); VS_PRIM is a widget-level estimate */
+        const bool solid = fp_on && fprog->hash == FS_SOLID;   /* only reaches this point with g_hud_comic_strict (is_hud_draw) */
+        if (solid && (!have_ext || !plain)) return { 0.0f, S.sx, false };   /* flat colour of unknown extent: old rule (full width) */
+        exact_ext = have_ext && plain;
         if (have_ext) {
             { static int n = 0; if (wide_trace_on() && x1 - x0 >= 1.5f && n++ < 6000) { TexInfo t0{}; for (int i = 0; i < 16; i++) if (fp_on && ((fprog->tex_used >> i) & 1) && c.ftex_set[i]) { tex_parse(c.ftex[i], t0); break; } GXM_LOGI("wide big quad: vs=%016llx fs=%016llx x=[%.2f %.2f] blend=%d count=%u tex %ux%u base=0x%x data=0x%08x", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, x0, x1, fpo && fpo->blend.valid, count, t0.width, t0.height, t0.base, t0.data); } }
             /* count <= 6: a single quad. The main menu's 30-index page-border piece (32x32 texture, x = +-1.063, i.e. 0.063 NDC of white margin beyond the 16:9 box, off-screen on the Vita)
              * must stay in the centred box; mapped over the whole widened target it drew 2 px white lines at both screen edges (tester feedback 6, item 3). */
-            if (plain && x1 - x0 >= 1.95f && count <= 6 && fp_on && fpo && fpo->blend.valid) return { 0.0f, S.sx, false };   /* blended full-screen quad (dim / vignette overlays) covers the whole screen */
+            TexInfo t0{}; if (fp_on) for (int i = 0; i < 16; i++) if (((fprog->tex_used >> i) & 1) && c.ftex_set[i]) { tex_parse(c.ftex[i], t0); break; }
+            const bool blendv = fp_on && fpo && fpo->blend.valid;
+            const bool wide_bg = g_dlg_tmbg || g_dlg_capbg;
+            { static const bool mtr = getenv("GXM_MENU_TRACE") != nullptr; if (mtr && wide_trace_on()) { static int n = 0; if (n++ < 30000) GXM_LOGI("menu draw: f%llu vs=%016llx fs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] n=%u tex %ux%u data=0x%08x blend=%d rc=%d vp=%d[%.0f %.0f %.0f %.0f] bb=%d", (unsigned long long)V.frame, (unsigned long long)vprog->hash, (unsigned long long)(fp_on ? fprog->hash : 0), x0, x1, y0, y1, count, t0.width, t0.height, t0.data, (int)blendv, (int)c.rc_mode, (int)c.viewport_set, c.vx_off, c.vx_sc, c.vy_off, c.vy_sc, (int)g_dlg_brightbg); } }
+            /* GR_WIDE_MENU_EDGE (section 17): START-menu screens built on the bright full-screen fill (map, power-up / talisman / status ...): the white outline ring, the thin border strips, the top bar's text /
+             * gem count and the two icon columns. The map art (wing path above) already fills the whole target, so the ring (FS_SOLID, 48 indices, +-3.4 wide, hole = map area) and the border strips are not drawn, the
+             * top bar background is stretched over the full width (its text / gem count then sit at the left / right screen edge) and each icon column is one edge-anchored cluster (touch remap: slots 0 / 1). */
+            if (g_wide_menu_edge && g_dlg_brightbg && !game && !narrow && plain && !g_wide_noanchor) {
+                const float w = x1 - x0; const bool isfs = fp_on;
+                const bool ring = isfs && fprog->hash == FS_SOLID && count == 48 && w >= 2.5f;
+                const bool strip = isfs && fprog->hash == 0xf0fc182236c280deull && count == 12 && t0.width == 24 && t0.height == 48;
+                if (ring || strip) { g_menu_drop = true; if (wide_trace_on()) { static int n = 0; if (n++ < 100) GXM_LOGI("wide menu: drop %s x=[%.3f %.3f] y=[%.3f %.3f]", ring ? "ring" : "strip", x0, x1, y0, y1); } return { 0.0f, S.sx, false }; }
+                if (isfs && fprog->hash == 0x2c1fc696b1f929c5ull && count == 108 && t0.width == 24 && t0.height == 24 && w >= 2.0f) return { 0.0f, S.sx, false };   /* edge shadow / vignette of the map area (9-slice, box +-1.07): stretched to the screen edges */
+                if (isfs && fprog->hash == 0x650a64ee6e6a976eull && count == 6 && w >= 1.95f && y1 - y0 >= 1.95f) return { 0.0f, S.sx, false };   /* full-screen tint over the map: full width (else the wings stay lighter than the box) */
+                if (y0 >= 0.77f && y1 <= 1.001f && x0 <= -0.99f && x1 >= 0.99f) return { 0.0f, S.sx, false };   /* top bar background + separator line: full width */
+                const uint64_t fh = isfs ? fprog->hash : 0;
+                const bool colpiece = (fh == 0xf0fc182236c280deull && ((t0.width == 24 && t0.height == 24 && count == 36) || (t0.width == 36 && t0.height == 36 && count == 6))) || (fh == 0x2c1fc696b1f929c5ull && t0.width == 92 && t0.height == 52) || fh == 0x29ed7b2e44b9a920ull;
+                if (colpiece && y1 <= 0.80f && x1 <= -0.79f && x0 >= -1.10f) { off = 0.0f; edge_pill_note(0, true, std::max(x0, -1.0f), x1, y0, y1); }
+                else if (colpiece && y1 <= 0.80f && x0 >= 0.81f && x1 <= 1.03f) { off += off; edge_pill_note(1, true, x0, std::min(x1, 1.0f), y0, y1); }
+                else if (y0 >= 0.84f && y1 <= 1.001f && w <= 1.2f) { const float cx = 0.5f * (x0 + x1); if (cx <= -0.30f) off = 0.0f; else if (cx >= 0.30f) off += off; }   /* top bar text (left) / gem icon + count (right) */
+            }
+            if (!g_hud_comic_strict) {
+                if (plain && x1 - x0 >= 1.95f && count <= 6 && blendv) return { 0.0f, S.sx, false };   /* blended full-screen quad (dim / vignette overlays) covers the whole screen */
+            } else {
+                /* GR_HUD_COMIC_STRICT: ComicDemo draws its panel borders with FS_SOLID and some art layers (pop-out figures) as single big blended quads; mapped full width they were stretched by
+                 * target/box width and escaped the 16:9 scissor into the black wings (tester fb_1201 v3_comic). Full width only for real full-screen fades / dims: */
+                const bool fullscr = plain && count <= 6 && x1 - x0 >= 1.95f && y1 - y0 >= 1.95f;
+                /* GR_WIDE_FSQUAD (fb s25_19 item 6): a full-screen effect (vignette / edge shadow) is often a 9-slice frame mesh (map shadow 2c1fc696: 108 indices, box +-1.07), more than the 54 indices the apple intro's
+                 * vignette needed; any full-box (>= 1.90 NDC each way) blended / fb-fetch mesh up to 192 indices over live 3D now stretches to the whole target, whatever the scene */
+                const int fs_max = g_wide_fsquad ? 192 : 54; const float fs_ext = g_wide_fsquad ? 1.90f : 1.95f;
+                const bool fullscr_mesh = g_wide_overlay && plain && count <= (uint32_t)fs_max && x1 - x0 >= fs_ext && y1 - y0 >= fs_ext && (!fp_on || !is_fragpos_fs(fprog->hash));
+                if (solid && fullscr && g_wide_mapfill) {   /* bright full-screen flat fill (map screen background); the ComicDemo's black fills / fades never qualify */
+                    float col[4]; const bool cok = solid_color(c, vprog, vp, idxfmt, index_data, col);
+                    if (cok && col[0] + col[1] + col[2] >= 2.4f && col[3] >= 0.5f) g_dlg_brightbg = true;
+                    if (wide_trace_on()) { static int n = 0; if (n++ < 200) GXM_LOGI("wide solid fill: x=[%.2f %.2f] y=[%.2f %.2f] col=%s(%.2f %.2f %.2f %.2f) bright=%d", x0, x1, y0, y1, cok ? "" : "?", cok ? col[0] : 0, cok ? col[1] : 0, cok ? col[2] : 0, cok ? col[3] : 0, (int)g_dlg_brightbg); }
+                }
+                /* GR_WIDE_MAPFILL: the map texture (one big textured quad running far past the box, x -2.2..1.8, y -1.1..2.9 at the start position) over the bright fill: drawn with square pixels like the box
+                 * but unclipped over the whole target (wing path), so the wings show more of the map instead of white bars (pre-round-7 it was stretched full width; round 7 boxed it) */
+                if (g_wide_mapfill && g_dlg_brightbg && !solid && !game && !narrow && count <= 6 && fp_on && (fprog->tex_used) && std::max(t0.width, t0.height) >= 1024 &&
+                    x1 - x0 >= 1.95f && y1 - y0 >= 1.95f && (x0 < -1.05f || x1 > 1.05f)) {
+                    if (wide_trace_on()) { static int n = 0; if (n++ < 100) GXM_LOGI("wide map fill: x=[%.3f %.3f] y=[%.3f %.3f] tex %ux%u", x0, x1, y0, y1, t0.width, t0.height); }
+                    return { hud_off(), S.scale, true, true, ceilf(S.vw * S.scale) / (float)S.col->w };
+                }
+                if (solid && (fullscr || (plain && count <= 6 && x1 - x0 >= 1.95f && S.tm_seen && !wide_ui_screen()) || (fullscr_mesh && g_dlg_tmbg && !wide_ui_screen()))) return { 0.0f, S.sx, false };   /* flat fade / wipe; full-width bar over the live 3D */
+                const bool ov_bg = g_wide_overlay ? wide_bg : (S.tm_seen || S.cap_seen);
+                const bool ov_blend = blendv || (g_wide_overlay && fp_on && fprog->fb_fetch);
+                const bool mesh_blend = (blendv && (fpo->blend.color_func != 0 || fpo->blend.alpha_func != 0)) || (fp_on && fprog->fb_fetch);
+                if (!solid && ov_blend && ov_bg && (fullscr || (fullscr_mesh && g_dlg_tmbg && mesh_blend))) {
+                    if (g_wide_fsquad && wide_trace_on()) { static int n = 0; if (n++ < 300) GXM_LOGI("wide fsquad: vs=%016llx fs=%016llx n=%u x=[%.3f %.3f] y=[%.3f %.3f]", (unsigned long long)vprog->hash, (unsigned long long)(fp_on ? fprog->hash : 0), count, x0, x1, y0, y1); }   /* dim / vignette: only over a full-width background (live 3D or the widened capture), never over the comic's black wings */
+                    const bool comic = wide_now() - g_comic_t < WIDE_UI_HOLD;   /* comic layers carry large art textures; dims are untextured or tiny */
+                    if ((g_wide_overlay && g_dlg_tmbg) || !comic || !(fprog->tex_used) || std::max(t0.width, t0.height) <= 64) return { 0.0f, S.sx, false };
+                }
+            }
+            /* GR_HUD_WIDE_BAND: a translucent band spanning the whole 16:9 box in live gameplay (challenge prompt "Take the challenge?" backdrop) runs edge to edge; untextured or small (gradient) textures only,
+             * so text runs (font atlases) and framed windows never take it; UI screens (comic, pause, Kaiwa) have game == false */
+            if (g_hud_wide_band && game && !narrow && plain && x0 <= -0.92f && x1 >= 0.92f && x0 >= -1.10f && x1 <= 1.10f && y1 - y0 <= 0.70f && count <= 54 && blendv &&
+                (!(fprog->tex_used) || std::max(t0.width, t0.height) <= 128)) {
+                if (wide_trace_on()) { static int n = 0; if (n++ < 200) GXM_LOGI("wide band: vs=%016llx fs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] count=%u tex %ux%u", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, x0, x1, y0, y1, count, t0.width, t0.height); }
+                return { 0.0f, S.sx, false };
+            }
+            /* GR_HUD_DIALOG_EDGE (see dlg_frame_track): pill = bottom-right piece x0 >= 0.20, x1 0.82..1.03, w 0.30..0.85, ymax <= -0.55 (the Kaiwa speech box (w 1.75) and its in-box paw (w 0.09) never match) */
+            if (g_hud_dialog_edge && !g_wide_popup_latch && !game && !narrow && plain && !g_wide_noanchor && wide_bg) {
+                const float w = x1 - x0;
+                if (y1 <= -0.55f && x0 >= 0.20f && x1 >= 0.82f && x1 <= 1.03f && w >= 0.30f && w <= 0.85f) {
+                    if (!g_dlg_pill_now && wide_trace_on()) GXM_LOGI("wide dialog pill: x=[%.3f %.3f] y=[%.3f %.3f]", x0, x1, y0, y1);
+                    edge_pill_note(2, false, x0, x1, y0, y1); g_dlg_pill_now = true; g_dlg_pill[0] = x0; g_dlg_pill[1] = x1; g_dlg_pill[2] = y0; g_dlg_pill[3] = y1;
+                }
+                if ((g_dlg_pill_now || g_dlg_pill_prev) && x0 >= g_dlg_pill[0] - 0.05f && x1 <= g_dlg_pill[1] + 0.05f && y0 >= g_dlg_pill[2] - 0.05f && y1 <= g_dlg_pill[3] + 0.10f) off += off;   /* pill + label + paw + tail: right edge */
+                else if (g_hud_dialog_back) {   /* GR_HUD_DIALOG_BACK: mirror image, bottom-left "Back" pill x1 <= -0.20, x0 -1.03..-0.82, w 0.30..0.85, ymax <= -0.55 -> left screen edge */
+                    if (y1 <= -0.55f && x1 <= -0.20f && x0 <= -0.82f && x0 >= -1.03f && w >= 0.30f && w <= 0.85f) {
+                        if (!g_dlg_bpill_now && wide_trace_on()) GXM_LOGI("wide dialog back pill: x=[%.3f %.3f] y=[%.3f %.3f]", x0, x1, y0, y1);
+                        edge_pill_note(3, false, x0, x1, y0, y1); g_dlg_bpill_now = true; g_dlg_bpill[0] = x0; g_dlg_bpill[1] = x1; g_dlg_bpill[2] = y0; g_dlg_bpill[3] = y1;
+                    }
+                    if ((g_dlg_bpill_now || g_dlg_bpill_prev) && x0 >= g_dlg_bpill[0] - 0.05f && x1 <= g_dlg_bpill[1] + 0.05f && y0 >= g_dlg_bpill[2] - 0.05f && y1 <= g_dlg_bpill[3] + 0.10f) off = 0.0f;   /* pill + label + icon: left edge */
+                }
+            }
+            /* GR_WIDE_POPUP_LATCH: sticky pill-edge latch, see g_pl. Works in UI screens (!game) and in live gameplay (game), so a popup keeps one mapping through its whole slide-in / slide-out. */
+            bool dlg_hit = false; int dlg_side = 0;
+            if (g_wide_popup_latch && g_hud_dialog_edge && !narrow && plain && !g_wide_noanchor && (game || wide_bg || wide_now() - g_pl[0].t < 0.5 || wide_now() - g_pl[1].t < 0.5)) {
+                const double tn = wide_now(); const float w = x1 - x0;
+                for (int si = 0; si < 2; si++) {
+                    PopLatch &L = g_pl[si]; const bool right = si == 0; const bool lat = tn - L.t < 0.5;
+                    const bool strict = y1 <= -0.55f && y0 >= -1.10f && w >= 0.30f && w <= 0.85f && (right ? (x0 >= 0.20f && x1 >= 0.82f && x1 <= 2.8f) : (x1 <= -0.20f && x0 <= -0.82f && x0 >= -2.8f));
+                    const bool relax = lat && y1 <= -0.20f && y0 >= -1.6f && w >= 0.10f && w <= 0.95f && (right ? (x0 >= 0.0f && x1 <= 2.8f) : (x1 <= 0.0f && x0 >= -2.8f));
+                    if (strict || relax) {
+                        if (!lat && wide_trace_on()) GXM_LOGI("wide popup latch: %s on x=[%.3f %.3f] y=[%.3f %.3f]", right ? "right" : "left", x0, x1, y0, y1);
+                        if (L.frame != V.frame || !lat || w >= L.r[1] - L.r[0]) { L.r[0] = x0; L.r[1] = x1; L.r[2] = y0; L.r[3] = y1; }
+                        L.frame = V.frame; L.t = tn;
+                        if (game) edge_pill_note(right ? 1 : 0, true, x0, x1, y0, y1); else if (w >= 0.30f) edge_pill_note(right ? 2 : 3, false, x0, x1, y0, y1);
+                    }
+                    if (tn - L.t < 0.5 && x0 >= L.r[0] - 0.30f && x1 <= L.r[1] + 0.30f && y0 >= L.r[2] - 0.20f && y1 <= L.r[3] + 0.20f) { dlg_hit = true; dlg_side = right ? 1 : -1; break; }
+                }
+                if (dlg_hit) {
+                    off = dlg_side > 0 ? off + off : 0.0f;
+                    if (g_wide_pawfix && !game) { S.anc_last = dlg_side; S.anc_age = 0; S.anc_last_pill = true; }   /* UI-screen mode: the unmeasured paw that follows takes the same edge (below) */
+                }
+                /* GR_WIDE_POPSLIDE (fb s25_20 item 3): while a popup's pill latch is live, a centre piece (panel, title, body text) that is outside the 16:9 box is drawn unclipped with the box mapping
+                 * (wing path), so a sliding piece continues to the physical screen edge instead of being cut at +-1. Static pieces lie inside the box and are untouched. */
+                if (g_wide_popslide && !dlg_hit && w <= 1.9f && (x0 < -1.0f || x1 > 1.0f) && (tn - g_pl[0].t < 0.5 || tn - g_pl[1].t < 0.5)) {
+                    if (wide_trace_on()) { static int n = 0; if (n++ < 200) GXM_LOGI("wide popup slide: vs=%016llx x=[%.3f %.3f]", (unsigned long long)vprog->hash, x0, x1); }
+                    return { off, S.scale, true, true, ceilf(S.vw * S.scale) / (float)S.col->w };
+                }
+            }
             /* World-to-screen markers (waypoint / lock-on / target arrows): the guest projects them with the stock 16:9 aspect (patch of FUN_8115751c, tools/gen_marker_patches.py), so their HUD coordinates are
              * already correct in the centred 16:9 box and run past it (x outside [-1,1]) for targets in the wings. A piece that leaves the box is such a marker: never edge-anchored (that would shift it away from its
              * target), and drawn unclipped over the whole target instead of being cut at the box edge (vk_draw_impl: full-width viewport, x scaled by wf in the vertex data / MVP). */
-            const int k0 = game && !narrow ? anchor_class(x0, x1, y0, y1, vprog->hash) : 0;
-            if (plain && k0 == 0 && !narrow && game && !g_wide_nowing && x1 - x0 <= 1.2f && (g_wide_wingtest || x0 < -1.03f || x1 > 1.03f)) {
+            const bool font = g_wide_latch2 && fp_on && fprog->hash == FS_FONT;
+            const int k0 = game && !narrow && !dlg_hit ? anchor_class(x0, x1, y0, y1, vprog->hash, font) : 0;
+            if (plain && k0 == 0 && !narrow && game && !dlg_hit && !g_wide_nowing && x1 - x0 <= 1.2f && (g_wide_wingtest || x0 < -1.03f || x1 > 1.03f)) {
                 if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide marker (wings): vs=%016llx x=[%.3f %.3f]", (unsigned long long)vprog->hash, x0, x1); }
                 return { off, S.scale, true, true, ceilf(S.vw * S.scale) / (float)S.col->w };
             }
-            if (game && !narrow) {
+            if (game && !narrow && dlg_hit) {   /* popup latch: the piece is anchored; its remembered class follows at once (unmeasured paws drawn after it, and in later frames, take it) */
+                if (g_anc_mem.size() > 4096) g_anc_mem.clear();
+                g_anc_mem[key] = { (int8_t)dlg_side, true, 0 };
+                S.anc_last = dlg_side; S.anc_age = 0; S.anc_last_pill = true; measured = true;
+                for (int i = 0; i < S.anc_npend; i++) { auto pi = g_anc_mem.find(S.anc_pend[i]); if (pi != g_anc_mem.end() && !pi->second.measured && pi->second.cls == 0) pi->second.cls = (int8_t)dlg_side; }
+                S.anc_npend = 0;
+            } else if (game && !narrow) {
                 int k = k0;
                 if (!plain && k == 0) { /* a skinned/other piece whose widget-level position is centred: not trusted (bones may carry the real position) -> neighbour rule below */ }
                 else {
                     if (g_anc_mem.size() > 4096) g_anc_mem.clear();
                     g_anc_mem[key] = { (int8_t)k, true, 0 };
-                    off += (float)k * off; S.anc_last = k; S.anc_age = 0; measured = true;
+                    off += (float)k * off; S.anc_last = k; S.anc_age = 0; S.anc_last_pill = g_anc_pill_hit; measured = true;
                     /* draws before this one that had no neighbour to learn from (first sight, start of the frame): they belong to the cluster of the first measured draw after them */
                     if (k != 0) for (int i = 0; i < S.anc_npend; i++) { auto pi = g_anc_mem.find(S.anc_pend[i]); if (pi != g_anc_mem.end() && !pi->second.measured && pi->second.cls == 0) { pi->second.cls = (int8_t)k; if (wide_trace_on()) GXM_LOGI("wide anchor: pending key -> %d (next measured draw)", k); } }
                     S.anc_npend = 0;
                 }
             }
         }
+        /* GR_WIDE_PAWFIX (fb s25_20 item 2): the paw of a pill is unmeasurable; it must keep the pill edge in EVERY frame (game / UI-screen mode flips and draw order made it alternate with the centred label
+         * position). A paw that was once drawn right after a pill piece is remembered per widget (g_paw_mem); while a pill latch of that side is live it takes that edge at once, also when drawn first. */
+        if (g_wide_pawfix && g_wide_popup_latch && !measured && !exact_ext && !narrow && !g_wide_noanchor) {
+            const double tn = wide_now(); const uint64_t pk = hud_key(c, vprog, fprog, fp_on, count);
+            const bool live[2] = { tn - g_pl[0].t < 0.5, tn - g_pl[1].t < 0.5 };
+            int sd = (S.anc_last_pill && S.anc_age < 12 && S.anc_last != 0 && (S.anc_last > 0 ? live[0] : live[1])) ? S.anc_last : 0;
+            if (sd) { if (g_paw_mem.size() > 256) g_paw_mem.clear(); g_paw_mem[pk] = (int8_t)sd; }
+            else { auto pm = g_paw_mem.find(pk); if (pm != g_paw_mem.end() && live[pm->second > 0 ? 0 : 1]) sd = pm->second; }
+            if (sd) {
+                off = sd > 0 ? off + off : 0.0f; measured = true; S.anc_age++;
+                if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide paw: vs=%016llx -> %d", (unsigned long long)vprog->hash, sd); }
+            }
+        }
         if (!measured && game && !narrow) {
             /* neighbour rule: the class of the previous measured draw if it is only a few HUD draws back (frame, fill and icon of one gauge are consecutive draws), else unknown */
             const int e = S.anc_age < 6 ? S.anc_last : 99;
+            /* fb19: the paw of a pill is an unmeasurable (animated) piece drawn after the pill / label. Its remembered class (shared key, learnt in another popup or still 0 for 3 frames) put it at the
+             * 16:9 position over the label of a single-pill popup. Right after a bottom-band pill piece (within 12 unmeasured draws) it takes that piece's edge at once. */
+            const int ep = (S.anc_last_pill && S.anc_age < 12 && S.anc_last != 0) ? S.anc_last : 0;
             auto it = g_anc_mem.find(key);
-            if (it != g_anc_mem.end()) {   /* remembered class of this very widget; an edge class learnt from neighbours can replace a remembered centre only after 3 consecutive frames of evidence */
+            if (ep) {
+                off += (float)ep * off;
+                if (wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide anchor: vs=%016llx unmeasured after pill piece -> %d", (unsigned long long)vprog->hash, ep); }
+            } else if (it != g_anc_mem.end()) {   /* remembered class of this very widget; an edge class learnt from neighbours can replace a remembered centre only after 3 consecutive frames of evidence */
                 AncMem &mm = it->second;
                 if (!mm.measured && e != 99 && e != mm.cls && e != 0 && mm.cls == 0) { if (++mm.n >= 3) { mm.cls = (int8_t)e; mm.n = 0; } } else if (e == mm.cls || e == 99) mm.n = 0;
                 off += (float)mm.cls * off;
@@ -1294,22 +1774,84 @@ static XMap draw_xmap(const Ctx &c, Program *vprog, Program *fprog, bool fp_on, 
             }
         }
         if (!measured) S.anc_age++;
+        /* GR_WIDE_TOUCHFX (fb s25_20 item 8): touch-feedback sparkle (touchef.gcd; fs f0fc1822 with textures 44x44 / 12x64 / 12x128, UI vs). The game places it from its own (16:9-space) touch position; shift it so it sits under the real finger.
+         * The core (44x44 sprite, zero-extent quad at the touch point) gives the measured shift; its companions (trail, spread sparkles) get the same shift. */
+        if (g_wide_touchfx && !narrow && have_ext && fp_on && fprog->hash == 0xf0fc182236c280deull && vprog->hash == VS_UI) {
+            float tf[2]; TexInfo tt{}; for (int ti = 0; ti < 16; ti++) if (((fprog->tex_used >> ti) & 1) && c.ftex_set[ti]) { tex_parse(c.ftex[ti], tt); break; }
+            const bool t44 = tt.width == 44 && tt.height == 44 && count == 6, t12 = tt.width == 12 && ((tt.height == 64 && count == 3) || (tt.height == 128 && count == 72));
+            static float s_dx = 0, s_cx = 0; static double s_t = -10;
+            const double tn = wide_now(); const float boxpx = ceilf(S.vw * hs); const float cxn = 0.5f * (x0 + x1);
+            if (touchfx_live(tf) && (t44 || t12)) {
+                if (t44 && x1 - x0 < 0.01f && fabsf(0.5f * (y0 + y1) - (1.0f - 2.0f * tf[1])) < 0.15f) { s_dx = tf[0] * (float)S.col->w - (off + 0.5f * (cxn + 1.0f) * boxpx); s_cx = cxn; s_t = tn; }
+                if (tn - s_t < 0.3 && (t12 || fabsf(cxn - s_cx) < 0.45f)) {
+                    if (touchfx_trace_on()) { static int n = 0; if (n++ % 20 == 0) GXM_LOGI("touchfx: tex %ux%u n=%u x=[%.3f %.3f] finger %.3f,%.3f shift %.1f px", tt.width, tt.height, count, x0, x1, tf[0], tf[1], s_dx); }
+                    return { off + s_dx, S.scale, true, true, ceilf(S.vw * S.scale) / (float)S.col->w };
+                }
+            }
+        }
         { static int n = 0; if (wide_trace_on() && n++ < 2000) GXM_LOGI("wide hud draw: vs=%016llx fs=%016llx off=%.0f count=%u tex0fmt blend=%d", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, off, count, fpo && fpo->blend.valid); }
         XMap m{ off, hs, true }; if (narrow) { m.ysc = hs; m.yoff = yo; }
         return m;
+    }
+    /* fb19 item 7 (GR_WIDE_CAPPANEL): the gameplay -> comic transition draws the captured gameplay frame as a small comic panel (a sub-screen quad sampling the widened capture, with its own outline pieces
+     * in the 16:9 box). The full-width capture rule stretched it x(S.sx / S.scale) and left it unclipped in the wings, while its outline stayed in the box. A capture draw that is not a full-screen blit,
+     * while ComicDemo is on screen, is mapped like every other panel piece (centred 16:9 box, clipped; the whole widened frame fills the panel). Full-screen blits (Kaiwa / pause dim) keep the old rule. */
+    if (g_wide_cappanel && g_capdraw && !vkc_aspect_narrow() && wide_now() - g_comic_t < WIDE_UI_HOLD) {
+        float x0, x1, y0, y1;
+        if (quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1) && (x1 - x0 < 1.90f || y1 - y0 < 1.90f)) {
+            if (wide_trace_on()) { static int n = 0; if (n++ < 200) GXM_LOGI("wide cap panel: vs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] n=%u", (unsigned long long)vprog->hash, x0, x1, y0, y1, count); }
+            return { hud_off(), hud_scale(), true };
+        }
     }
     return { 0.0f, S.sx, false };
 }
 /* scaled-pixel rectangle a draw can touch: viewport rectangle intersected with the region-clip scissor and the target */
 static Scene::Rc draw_rect(const Ctx &c, const XMap &xm) {
     float vxo, vxs, vyo, vys; const float sc = xm.ysc > 0.0f ? xm.ysc : S.scale, yo = xm.yoff;
-    if (c.viewport_set) { vxo = c.vx_off; vxs = c.vx_sc; vyo = c.vy_off; vys = c.vy_sc; } else { vxo = 0.5f * S.vw; vxs = 0.5f * S.vw; vyo = 0.5f * S.vh; vys = -0.5f * S.vh; }
+    if (c.viewport_set) { vxo = c.vx_off * S.msx; vxs = c.vx_sc * S.msx; vyo = c.vy_off * S.msy; vys = c.vy_sc * S.msy; } else { vxo = 0.5f * S.vw; vxs = 0.5f * S.vw; vyo = 0.5f * S.vh; vys = -0.5f * S.vh; }
     float px = xm.off + (vxo - fabsf(vxs)) * xm.sc, py = yo + (vyo - vys) * sc, pw = 2.0f * fabsf(vxs) * xm.sc, ph = 2.0f * vys * sc;
     Scene::Rc r{ (int32_t)std::min(px, px + pw), (int32_t)std::min(py, py + ph), (int32_t)ceilf(std::max(px, px + pw)), (int32_t)ceilf(std::max(py, py + ph)) };
     int32_t sx0 = 0, sy0 = 0, sx1 = (int32_t)S.col->w, sy1 = (int32_t)S.col->h;
-    if (c.rc_mode == GXM_REGION_OUTSIDE) { sx0 = (int32_t)(xm.off + c.rc_x0 * xm.sc); sy0 = (int32_t)(yo + c.rc_y0 * sc); sx1 = std::min<int32_t>(sx1, (int32_t)(xm.off + (c.rc_x1 + 1) * xm.sc)); sy1 = std::min<int32_t>(sy1, (int32_t)(yo + (c.rc_y1 + 1) * sc)); }
+    if (c.rc_mode == GXM_REGION_OUTSIDE) { sx0 = (int32_t)(xm.off + c.rc_x0 * S.msx * xm.sc); sy0 = (int32_t)(yo + c.rc_y0 * S.msy * sc); sx1 = std::min<int32_t>(sx1, (int32_t)(xm.off + (c.rc_x1 + 1) * S.msx * xm.sc)); sy1 = std::min<int32_t>(sy1, (int32_t)(yo + (c.rc_y1 + 1) * S.msy * sc)); }
     r.x0 = std::max(r.x0, sx0); r.y0 = std::max(r.y0, sy0); r.x1 = std::min(r.x1, sx1); r.y1 = std::min(r.y1, sy1);
     return r;
+}
+/* GR_WIDE_CAMPLANE (fb s25_20 item 4a, widescreen_status.md section 21): full-screen colour effects of cutscenes / scripted events (the red tint while the raven flies over Kat after the intro, fades) are
+ * drawn by the game as a camera-attached 3D mesh in the 3D scene target with the vertex-colour program 0d19e0de (the same program as the intro card, any fragment program: tint 276fb420 is an fb-fetch blend,
+ * 360 indices). The plane is sized to the 16:9 frustum, so with the widened (Hor+) camera it projects to x = +-(16/9)/aspect only and the effect stopped at the 16:9 box. A 0d19e0de draw on a widened
+ * 3D target whose projected extent spans the full height and ends at the 16:9 frustum edges is stretched about the centre by the widescreen factor (same transform as GR_WIDE_INTROCARD). */
+static float half_to_float(uint16_t h);
+static bool camplane_draw(const Ctx &c, VertexProgram *vp, Program *vprog, Program *fprog, bool fp_on, const XMap &xm, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
+    if (!g_wide_camplane || vprog->hash != 0x0d19e0ded7715642ull) return false;
+    if (bars_trace_on()) { static int n = 0; if (n++ < 20) GXM_LOGI("wide camplane cand: fs=%016llx n=%u tgt 0x%08x sx %.3f sc %.3f hud %d disp %d", (unsigned long long)(fp_on ? fprog->hash : 0), count, S.cd.data, S.sx, S.scale, (int)xm.hud, (int)is_display_target()); }
+    if (S.sx == S.scale || xm.hud || is_display_target() || count > 1024 || !index_data) return false;
+    uint32_t loc = ~0u; for (auto &a : vprog->attrs) if (a.name == "i_f4Position") loc = a.location;
+    const VkVertexInputAttributeDescription *at = nullptr; for (auto &a : vp->attrs) if (a.location == loc) at = &a;
+    if (!at || (bars_trace_on() && at->format != VK_FORMAT_R16G16B16A16_SFLOAT && at->format != VK_FORMAT_R32G32B32A32_SFLOAT && at->format != VK_FORMAT_R32G32B32_SFLOAT && at->format != VK_FORMAT_R16G16B16_SFLOAT)) { if (bars_trace_on()) GXM_LOGI("wide camplane: position attr %s fmt %d", at ? "found" : "missing", at ? (int)at->format : -1); return false; }
+    const bool f16 = at->format == VK_FORMAT_R16G16B16A16_SFLOAT || at->format == VK_FORMAT_R16G16B16_SFLOAT;
+    if (!f16 && at->format != VK_FORMAT_R32G32B32A32_SFLOAT && at->format != VK_FORMAT_R32G32B32_SFLOAT) return false;
+    uint32_t stride = 0; for (auto &b : vp->binds) if (b.binding == at->binding) stride = b.stride;
+    const uint32_t sp = c.streams[at->binding], gp = c.ub[0][1]; if (!stride || !sp || !gp) return false;   /* u_m4WorldViewProjection: vertex uniform buffer 1, offset 0 (shader json) */
+    float m[16]; memcpy(m, H(gp), sizeof m);
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f; const uint8_t *ip = H(index_data);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t v = idxfmt == GXM_INDEX_U32 ? ((const uint32_t *)ip)[i] : ((const uint16_t *)ip)[i];
+        const uint8_t *q = H(sp) + (uint64_t)v * stride + at->offset; float p[3];
+        if (f16) { uint16_t h[3]; memcpy(h, q, 6); for (int k = 0; k < 3; k++) p[k] = half_to_float(h[k]); } else memcpy(p, q, 12);
+        const float cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        if (!(cw > 1e-6f)) {   /* behind the camera: not a camera plane */
+            if (bars_trace_on()) { static int n = 0; if (n++ < 6) GXM_LOGI("wide camplane: w<=0 p=(%.3f %.3f %.3f) m=[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f] f16=%d stride %u", p[0], p[1], p[2], m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15], (int)f16, stride); }
+            return false;
+        }
+        const float x = cx / cw, y = cy / cw; if (!(x == x) || !(y == y)) return false;
+        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    const float k = S.scale / S.sx;   /* 16:9 frustum edge in widened clip x */
+    /* covers the whole 16:9 view (full height, x past +-0.95 of the 16:9 frustum edge) but not the widened view, and is not a huge world plane (x width <= 2.6 x the 16:9 half-width).
+     * Measured: intro card x=[-0.99 0.92] y=[-2.33 1.78], k=0.814 (desktop 2.1667) */
+    const bool hit = y0 <= -0.95f && y1 >= 0.95f && x0 <= -0.95f * k && x1 >= 0.95f * k && (x0 > -1.0f || x1 < 1.0f) && x1 - x0 <= 2.6f * k;
+    if (bars_trace_on() || wide_trace_on()) { static int n = 0; if (n++ < 400) GXM_LOGI("wide camplane: fs=%016llx n=%u x=[%.3f %.3f] y=[%.3f %.3f] k=%.3f -> %s", (unsigned long long)(fp_on ? fprog->hash : 0), count, x0, x1, y0, y1, k, hit ? "stretch" : "keep"); }
+    return hit;
 }
 static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_data, uint32_t count) {
     uint64_t ta0 = g_ubstat ? rt_time_us() : 0;
@@ -1323,12 +1865,35 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
     if (!vprog->module || (fp_on && !fprog->module)) { TRACE("draw: SKIP missing module vs=%016llx fs=%016llx", (unsigned long long)vprog->hash, (unsigned long long)fprog->hash); if (g_skip_missing) return GXM_OK; }
     if (!vprog->module || (fp_on && !fprog->module)) return GXM_OK;
     if (!index_data) return GXM_ERR_INVALID_POINTER;
-    const bool fetch = fp_on && fprog->fb_fetch;
+    /* round 12: programmable blending (fb_fetch) through dual-source blending when the shader has a dual-source variant (shadertool/dsb.py) and has not reported a
+     * non-affine use of the destination: no input-attachment read, no fbf render pass, ordered by the blend unit. Otherwise the old input-attachment path (fetch). */
+    bool dsb = false;
+    if (fp_on && fprog->fb_fetch && V.dsb && fprog->dsb_module && !fprog->dsb_bad && !(fp->blend.valid && (fp->blend.color_func != 0 || fp->blend.alpha_func != 0))) {
+        const uint32_t ff = V.fbf_flags_ptr ? V.fbf_flags_ptr[fprog->hash & 4095u] : 0u;
+        if ((ff & 2u) && !fprog->dsb_nf) { fprog->dsb_nf = true; static int n2 = 0; if (n2++ < 64) GXM_LOGI("fb-fetch dual-source: fs %016llx produced a NaN/Inf blend term (sanitised, round 13)", (unsigned long long)fprog->hash); }
+        if (ff & 1u) {   /* bit 0 = non-affine; bit 1 = non-finite (telemetry only) */
+            fprog->dsb_bad = true; static int n = 0; if (n++ < 64) GXM_LOGI("fb-fetch dual-source: fs %016llx uses the destination non-affinely -> input-attachment path", (unsigned long long)fprog->hash);
+        } else dsb = true;
+    }
+    const bool fetch = fp_on && fprog->fb_fetch && !dsb;
+    if (fp_on && fprog->fb_fetch) {   /* one line per 300 presents: how many programmable-blend draws went through dual-source blending vs the input attachment */
+        static uint64_t f0 = 0, nd = 0, ni = 0; if (dsb) nd++; else ni++;
+        if (V.frame >= f0 + 300) { if (f0) GXM_LOGI("fb-fetch draws (last ~300 presents): dual-source %llu, input-attachment %llu", (unsigned long long)nd, (unsigned long long)ni); f0 = V.frame; nd = ni = 0; }
+    }
     if (fetch && !S.fbf) {   /* switch this target to the framebuffer-fetch render pass variant (one split, then remembered) */
         S.col->fbf_hint = true; g_prof.split_fbf++; split_scene();
     }
 
     const XMap xm = draw_xmap(c, vprog, fprog, fp_on, vp, idxfmt, index_data, count);
+    if (g_menu_drop) { g_menu_drop = false; return GXM_OK; }   /* GR_WIDE_MENU_EDGE: menu frame art that is not drawn */
+    if (g_wide_boxcover && xm.hud && !xm.wing && S.sx != S.scale && S.area_full && count <= 6 && is_display_target() && !vkc_aspect_narrow() &&
+        !(fp->blend.valid) && !(fp_on && fprog->fb_fetch)) {   /* GR_WIDE_BOXCOVER: opaque full-box letterboxed draw -> black wings */
+        float x0, x1, y0, y1;
+        if (quad_extent(c, vp, vprog, idxfmt, index_data, count, &x0, &x1, &y0, &y1) && x0 <= -0.99f && x1 >= 0.99f && y0 <= -0.99f && y1 >= 0.99f) {
+            wide_wings_clear_now();
+            if (bars_trace_on() || wide_trace_on()) { static int n = 0; if (n++ < 300) GXM_LOGI("wide boxcover: f%llu disp 0x%08x vs=%016llx fs=%016llx x=[%.3f %.3f] y=[%.3f %.3f] -> wings black", (unsigned long long)V.frame, S.cd.data, (unsigned long long)vprog->hash, (unsigned long long)(fp_on ? fprog->hash : 0), x0, x1, y0, y1); }
+        }
+    }
     if (S.sx != S.scale) {   /* GXM_WIDE_DUMP=<seconds>: list every draw on widened/display targets for ~0.2 s from that log time (finding which draw is which HUD piece) */
         static const char *wd = getenv("GXM_WIDE_DUMP"); static double wd_t0 = wd ? atof(wd) : 0;
         double tn = rt_time_us() / 1000000.0;
@@ -1338,10 +1903,24 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             GXM_LOGI("wdump: tgt %ux%u disp=%d vs=%016llx fs=%016llx prim=%u n=%u ext=%s[%.3f %.3f] y[%.3f %.3f] blend=%d tex%d %ux%u data=0x%08x off=%.0f hud=%d wing=%d", S.vw, S.vh, (int)is_display_target(), (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, prim, count, me ? "y" : "n", x0, x1, y0, y1, (int)(c.fp && c.fp->blend.valid), ti, t0.width, t0.height, t0.data, xm.off, (int)xm.hud, (int)xm.wing);
         }
     }
+    /* GR_WIDE_INTROCARD: the new-game intro (Demo/ep00_00p_cuta, title_sce2) puts a camera-attached untextured 3D plane in front of the camera (vs 0d19e0de / fs ad7c202f, 2 triangles) that exactly covers the
+     * 16:9 view: black behind the JAPAN Studio logo, then fading through a white light flash into the apple scene. With the widened camera (Hor+) it covers only x +-0.9 of the target: the sky showed at both
+     * sides of the black card and the light fade made a lighter 16:9 box (tester fb_1205 shot_36..38). Measured on desktop (GXM_WIDE_DUMP): it is a 3D-target draw, not a display/HUD draw, so the 0.18.0
+     * GR_WIDE_BACKDROP / GR_WIDE_OVERLAY rules never saw it. Scaling its clip x by the widescreen factor (viewport about the centre) makes it cover the widened view like it covers the Vita screen.
+     * The white mist of the light fade is a camera-attached sheet of the generic fog-billboard material (vs 28acfa11 / fs 77c8b540, also used for world fog in gameplay, so never touched there): it is
+     * stretched the same way only while the intro card is being drawn (card seen in the last 1.5 s; GXM_SKIP_VS bisection: skipping 28acfa11 removes the lighter box, skipping the card does not). */
+    static double s_card_t = -1e9; const double tnow = wide_now();
+    bool introcard = g_wide_introcard && S.sx != S.scale && count <= 6 && vprog->hash == 0x0d19e0ded7715642ull && fp_on && fprog->hash == 0xad7c202f6c6ab10bull;
+    if (introcard) { if (tnow - s_card_t > 1.0 && wide_trace_on()) GXM_LOGI("wide intro card: drawn (stretch x%.3f)", S.sx / S.scale); s_card_t = tnow; }
+    else if (g_wide_introcard && S.sx != S.scale && tnow - s_card_t < 1.5 && vprog->hash == 0x28acfa119d9cf765ull && fp_on && fprog->hash == 0x77c8b540c710b2edull) introcard = true;
+    if (!introcard && camplane_draw(c, vp, vprog, fprog, fp_on, xm, idxfmt, index_data, count)) introcard = true;   /* GR_WIDE_CAMPLANE (section 21) */
     bool wing = false;   /* wing marker with the stock full-screen guest viewport (the only case the pre-scaled full-width viewport reproduces exactly) */
     if (xm.wing) {
-        float vxo_ = 0.5f * S.vw, vxs_ = 0.5f * S.vw; if (c.viewport_set) { vxo_ = c.vx_off; vxs_ = c.vx_sc; }
-        wing = fabsf(vxs_ - 0.5f * S.vw) < 0.5f && fabsf(vxo_ - 0.5f * S.vw) < 0.5f && fabsf(xm.off + vxo_ * xm.sc - 0.5f * (float)S.col->w) < 1.5f;
+        if (!xm.hud) wing = true;
+        else {
+            float vxo_ = 0.5f * S.vw, vxs_ = 0.5f * S.vw; if (c.viewport_set) { vxo_ = c.vx_off; vxs_ = c.vx_sc; }
+            wing = fabsf(vxs_ - 0.5f * S.vw) < 0.5f && fabsf(vxo_ - 0.5f * S.vw) < 0.5f && fabsf(xm.off + vxo_ * xm.sc - 0.5f * (float)S.col->w) < 1.5f;
+        }
     }
     uint32_t wing_bind = ~0u, wing_off = 0;   /* VS_PASS2D: stream / byte offset of i_f3Position (x is NDC in the vertex data) */
     if (wing && vprog->hash == VS_PASS2D) {
@@ -1373,6 +1952,11 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             Scene::Rc dr = draw_rect(c, xm);
             if (dr.x0 < S.area.x0 || dr.y0 < S.area.y0 || dr.x1 > S.area.x1 || dr.y1 > S.area.y1) { g_prof.split_area++; split_scene(); }
         }
+    }
+    if (fetch && g_fbf_split_mode && S.pass_draws > 0 && (g_fbf_split_mode != 2 || S.pass_nf > 0)) {   /* round 9 GXM_FBF_SPLIT: read earlier writes of this pass through a pass boundary instead of an in-pass barrier */
+        Scene::Rc dr = draw_rect(c, xm); bool ov = false;   /* draw rectangle = viewport x region clip (3D draws: usually the whole target) */
+        for (auto &w : S.written) if (w.x0 < dr.x1 && dr.x0 < w.x1 && w.y0 < dr.y1 && dr.y0 < w.y1) { ov = true; break; }
+        if (ov) { g_prof.split_fbfs++; split_scene(); }
     }
     if (g_ubstat) { static std::atomic<uint64_t> au{0}, an{0}; au += rt_time_us() - ta0; if ((++an % 200000) == 0) GXM_LOGI("prestat: xmap+hazard avg %.2fus", (double)au / an); }
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -1438,7 +2022,7 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             GXM_LOGW("draw skipped: ring/descriptor exhaustion"); return GXM_OK;
         }
         uint64_t sg3 = pnow();
-        VkPipeline pipe = get_pipeline(c, prim, fp_on, fetch);
+        VkPipeline pipe = get_pipeline(c, prim, fp_on, fetch, dsb);
         if (!pipe) return GXM_OK;
         VkCommandBuffer cb = sl.cb;
         if (!S.dset0) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, V.pl, 0, 1, &V.dset0, 0, nullptr); S.dset0 = true; }
@@ -1447,17 +2031,18 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
 
         /* viewport / scissor */
         float vxo, vxs, vyo, vys, vzo, vzs;
-        if (c.viewport_set) { vxo = c.vx_off; vxs = c.vx_sc; vyo = c.vy_off; vys = c.vy_sc; vzo = c.vz_off; vzs = c.vz_sc; }
+        if (c.viewport_set) { vxo = c.vx_off * S.msx; vxs = c.vx_sc * S.msx; vyo = c.vy_off * S.msy; vys = c.vy_sc * S.msy; vzo = c.vz_off; vzs = c.vz_sc; }
         else { vxo = 0.5f * S.vw; vxs = 0.5f * S.vw; vyo = 0.5f * S.vh; vys = -0.5f * S.vh; vzo = 0.5f; vzs = 0.5f; }
         VkViewport vpt; const float sc = S.scale, ysc = xm.ysc > 0.0f ? xm.ysc : S.scale, yo = xm.yoff;
         vpt.x = xm.off + (vxo - fabsf(vxs)) * xm.sc; vpt.y = yo + (vyo - vys) * ysc; vpt.width = 2.0f * fabsf(vxs) * xm.sc; vpt.height = 2.0f * vys * ysc; vpt.minDepth = 0.0f; vpt.maxDepth = 1.0f;
+        if (introcard) { const float cx = vpt.x + 0.5f * vpt.width; vpt.width *= S.sx / S.scale; vpt.x = cx - 0.5f * vpt.width; }   /* GR_WIDE_INTROCARD: clip x scaled about the centre */
         if (wing) { vpt.x = 0.0f; vpt.width = (float)S.col->w; }   /* x ndc is pre-scaled by xm.wf (vertex data / MVP), so box x ndc +-1 still lands on the box edges but the guard against clipping is the whole target */
         if (!S.vp_valid || memcmp(&S.vp, &vpt, sizeof vpt) != 0) { vkCmdSetViewport(cb, 0, 1, &vpt); S.vp = vpt; S.vp_valid = true; }
         VkRect2D scr; scr.offset = { 0, 0 }; scr.extent = { S.col->w, S.col->h };
         if (xm.hud && !wing && xm.off == hud_off()) { scr.offset = { (int32_t)xm.off, 0 }; scr.extent = { (uint32_t)std::max(0.0f, std::min(ceilf(S.vw * xm.sc), (float)S.col->w - xm.off)), S.col->h };
             if (xm.yoff > 0.0f) { scr.offset.y = (int32_t)xm.yoff; scr.extent.height = (uint32_t)std::max(0.0f, std::min(ceilf(S.vh * ysc), (float)S.col->h - xm.yoff)); } }   /* centred HUD never draws into the wings (edge-anchored pieces may) */
         if (c.rc_mode == GXM_REGION_OUTSIDE) {
-            int32_t x0 = (int32_t)(xm.off + c.rc_x0 * xm.sc), y0 = (int32_t)(yo + c.rc_y0 * ysc), x1 = (int32_t)(xm.off + (c.rc_x1 + 1) * xm.sc), y1 = (int32_t)(yo + (c.rc_y1 + 1) * ysc);
+            int32_t x0 = (int32_t)(xm.off + c.rc_x0 * S.msx * xm.sc), y0 = (int32_t)(yo + c.rc_y0 * S.msy * ysc), x1 = (int32_t)(xm.off + (c.rc_x1 + 1) * S.msx * xm.sc), y1 = (int32_t)(yo + (c.rc_y1 + 1) * S.msy * ysc);
             x0 = std::max<int32_t>(x0, scr.offset.x); x1 = std::min<int32_t>(x1, scr.offset.x + (int32_t)scr.extent.width);
             x1 = std::min<int32_t>(x1, (int32_t)S.col->w); y0 = std::max<int32_t>(y0, scr.offset.y); y1 = std::min<int32_t>(y1, std::min<int32_t>((int32_t)S.col->h, scr.offset.y + (int32_t)scr.extent.height));
             scr.offset = { x0, y0 }; scr.extent = { (uint32_t)std::max(0, x1 - x0), (uint32_t)std::max(0, y1 - y0) };
@@ -1475,9 +2060,9 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             if (S.st_cm != c.stencil.cmask) { vkCmdSetStencilCompareMask(cb, VK_STENCIL_FRONT_AND_BACK, c.stencil.cmask); S.st_cm = c.stencil.cmask; }
             if (S.st_wm != c.stencil.wmask) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FRONT_AND_BACK, c.stencil.wmask); S.st_wm = c.stencil.wmask; }
         }
-        pc.fb[0] = sc; pc.fb[1] = 1.0f / sc; pc.fb[2] = (float)S.col->w; pc.fb[3] = (float)S.col->h;
+        pc.fb[0] = sc; pc.fb[1] = 1.0f / (sc * S.msy); pc.fb[2] = (float)S.col->w; pc.fb[3] = (float)S.col->h;
         /* fragpos.x = (gl_FragCoord.x - zv.z) * fb.y * (1 + zv.w): undo the HUD offset / the anisotropic x scale so shaders keep seeing Vita pixel coordinates (zero = stock behaviour) */
-        pc.zv[0] = vzo; pc.zv[1] = vzs; pc.zv[2] = xm.off; pc.zv[3] = sc / xm.sc - 1.0f;
+        pc.zv[0] = vzo; pc.zv[1] = vzs; pc.zv[2] = xm.off; pc.zv[3] = (sc * S.msy) / (xm.sc * S.msx) - 1.0f;
         pc.yv[0] = yo; pc.yv[1] = sc / ysc - 1.0f; pc.yv[2] = pc.yv[3] = 0.0f;   /* fragpos.y = (y - yo) / ysc */
         { static thread_local PC s_lpc; static thread_local uint64_t s_lpc_pass = 0;   /* unchanged push constants within the same pass (same command buffer): skip the call */
           if (s_lpc_pass != S.pass_id || memcmp(&s_lpc, &pc, sizeof pc) != 0) { vkCmdPushConstants(cb, V.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc); s_lpc = pc; s_lpc_pass = S.pass_id; } }
@@ -1500,13 +2085,16 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
             /* bind each binding individually (bindings may be sparse) */
             for (uint32_t i = 0; i < nvb; i++) { VkDeviceSize o = vol[i]; vkCmdBindVertexBuffers(cb, vbind[i], 1, &vbl[i], &o); }
         }
-        if (fetch && V.fbf_mode == 2) {   /* make previous color writes visible to the input-attachment read of this draw */
+        if (fetch && (V.fbf_mode == 2 || V.fbf_barrier) && !g_fbf_split_mode) {   /* make previous color writes visible to the input-attachment read of this draw (GXM_FBF_SPLIT: pass splits instead) */
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
         }
         vkCmdBindIndexBuffer(cb, V.ring, off_idx, idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-        TRACE("draw: scene %llu vs=%016llx fs=%016llx%s prim=0x%x idx=%u(%s) min=%u max=%u binds=%u attrs=%u vp=[%.0f %.0f %.0f %.0f] sc=[%d %d %u %u] cull=%u zfunc=%u zw=%d fp_on=%d fetch=%d blend=%d mask=%x tex0=%d tgt=%ux%u",
-              (unsigned long long)S.scene_id, (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, fprog->fallback ? "(fb)" : "", prim, count, idx32 ? "u32" : "u16", mn, mx,
+        { extern void gxm_drawring_add(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, int, int, int, uint32_t, uint32_t, uint32_t, int, uint32_t, uint32_t);
+          gxm_drawring_add(V.frame, S.scene_id, vprog->hash, fprog->hash, S.cd.data, S.vw << 16 | S.vh, fetch ? 1 : dsb ? 2 : 0, fp->blend.valid ? fp->blend.color_func : -1, fp->blend.valid ? fp->blend.color_mask : 0xF,
+                           count, (c.depth_func >> 22) & 7, (c.depth_write & GXM_DEPTH_WRITE_DISABLED) == 0, fp_on, ring_tex_mask(c, vprog, fprog, fp_on, 0), ring_tex_mask(c, vprog, fprog, fp_on, 1)); }
+        TRACE("draw: ctx %p vpset %d scene %llu vs=%016llx fs=%016llx%s prim=0x%x idx=%u(%s) min=%u max=%u binds=%u attrs=%u vp=[%.0f %.0f %.0f %.0f] sc=[%d %d %u %u] cull=%u zfunc=%u zw=%d fp_on=%d fetch=%d blend=%d mask=%x tex0=%d tgt=%ux%u",
+              (void *)&c, (int)c.viewport_set, (unsigned long long)S.scene_id, (unsigned long long)vprog->hash, (unsigned long long)fprog->hash, fprog->fallback ? "(fb)" : "", prim, count, idx32 ? "u32" : "u16", mn, mx,
               (unsigned)vp->binds.size(), (unsigned)vp->attrs.size(), vpt.x, vpt.y, vpt.width, vpt.height, scr.offset.x, scr.offset.y, scr.extent.width, scr.extent.height, c.cull,
               (c.depth_func >> 22) & 7, (c.depth_write & GXM_DEPTH_WRITE_DISABLED) == 0, fp_on, fetch, fp->blend.valid ? fp->blend.color_func : -1, fp->blend.valid ? fp->blend.color_mask : 0xF, c.ftex_set[0], S.col->w, S.col->h);
         if (g_trace >= 4) {
@@ -1523,7 +2111,7 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
         }
         { uint64_t sg4 = pnow(); g_prof.s_pipe += pd(sg3, sg4); g_prof.s_rec += pd(sg3, sg4); }
         vkCmdDrawIndexed(cb, count, 1, 0, -(int32_t)mn, 0);
-        S.draws++; S.pass_draws++; g_prof.draws++;
+        S.draws++; S.pass_draws++; if (!fetch) S.pass_nf++; g_prof.draws++;
         return GXM_OK;
     }
     return GXM_OK;
@@ -1535,7 +2123,7 @@ static int vk_draw_impl(Ctx &c, uint32_t prim, uint32_t idxfmt, uint32_t index_d
 RImg *vkd_find_present_image(const DisplayFB &fb) {
     std::lock_guard<std::recursive_mutex> lk(g_be_mu);
     auto it = V.colors.find(fb.base);
-    if (it != V.colors.end() && it->second->valid) { it->second->is_display = true; return it->second; }
+    if (it != V.colors.end() && it->second->valid) { it->second->is_display = true; g_bw_presented.insert(fb.base); return it->second; }   /* GR_WIDE_BLACKWINGS3 */
     /* not a rendered surface: upload the raw memory (A8B8G8R8) once per call */
     if (!fb.base) return nullptr;
     uint32_t w = fb.width ? fb.width : 960, h = fb.height ? fb.height : 544, pitch = fb.pitch ? fb.pitch : w;
@@ -1670,14 +2258,14 @@ void gxm_debug_dump_targets(uint64_t frame_no) {
         char path[512]; snprintf(path, sizeof path, "%s/f%llu_%08x_fmt%d_%ux%u.ppm", dir.c_str(), (unsigned long long)frame_no, kv.first, (int)r->fmt, r->w, r->h);
         FILE *f = fopen(path, "wb");
         if (f) {
-            fprintf(f, "P6\n%u %u\n255\n", r->w, r->h); const uint8_t *src = sm.mapped; float mx[3] = { 0, 0, 0 };
+            fprintf(f, "P6\n%u %u\n255\n", r->w, r->h); const uint8_t *src = sm.mapped; float mx[3] = { 0, 0, 0 }; uint32_t nnan = 0, ninf = 0, nneg = 0;   /* non-finite / negative HDR channel counts (round 13) */
             std::vector<uint8_t> row((size_t)r->w * 3);
             for (uint32_t y = 0; y < r->h; y++) {
                 for (uint32_t x = 0; x < r->w; x++) {
                     const uint8_t *p = src + ((size_t)y * r->w + x) * bpp; float c[3] = { 0, 0, 0 };
                     switch (r->fmt) {
                     case VK_FORMAT_R8G8B8A8_UNORM: for (int k = 0; k < 3; k++) c[k] = p[k] / 255.0f; break;
-                    case VK_FORMAT_R16G16B16A16_SFLOAT: for (int k = 0; k < 3; k++) { uint16_t h; memcpy(&h, p + 2 * k, 2); c[k] = half_to_float(h) * hdr_scale; mx[k] = std::max(mx[k], c[k]); } break;
+                    case VK_FORMAT_R16G16B16A16_SFLOAT: for (int k = 0; k < 3; k++) { uint16_t h; memcpy(&h, p + 2 * k, 2); c[k] = half_to_float(h) * hdr_scale; mx[k] = std::max(mx[k], c[k]); if (c[k] != c[k]) nnan++; else if (std::isinf(c[k])) ninf++; else if (c[k] < 0) nneg++; } break;
                     case VK_FORMAT_R8_UNORM: c[0] = c[1] = c[2] = p[0] / 255.0f; break;
                     case VK_FORMAT_R8G8_UNORM: c[0] = p[0] / 255.0f; c[1] = p[1] / 255.0f; break;
                     case VK_FORMAT_R16_SFLOAT: { uint16_t h; memcpy(&h, p, 2); c[0] = c[1] = c[2] = half_to_float(h) * hdr_scale; break; }
@@ -1690,7 +2278,7 @@ void gxm_debug_dump_targets(uint64_t frame_no) {
                 fwrite(row.data(), 1, row.size(), f);
             }
             fclose(f);
-            if (r->fmt == VK_FORMAT_R16G16B16A16_SFLOAT) GXM_LOGI("dump %s (HDR max rgb %.2f %.2f %.2f, scale %.2f)", path, mx[0] / hdr_scale, mx[1] / hdr_scale, mx[2] / hdr_scale, hdr_scale); else GXM_LOGI("dump %s", path);
+            if (r->fmt == VK_FORMAT_R16G16B16A16_SFLOAT) GXM_LOGI("dump %s (HDR max rgb %.2f %.2f %.2f, scale %.2f; nan %u inf %u neg %u)", path, mx[0] / hdr_scale, mx[1] / hdr_scale, mx[2] / hdr_scale, hdr_scale, nnan, ninf, nneg); else GXM_LOGI("dump %s", path);
         }
         vkDestroyBuffer(V.dev, stg, nullptr); gpu_free(sm);
     }

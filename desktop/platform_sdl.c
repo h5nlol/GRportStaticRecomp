@@ -48,7 +48,7 @@ int desktop_init(const DesktopConfig *cfg) {
     int w = 960 * cfg->scale, h = 544 * cfg->scale;
     { const char *gw = getenv("GR_WINDOW"); int ww, hh; if (gw && sscanf(gw, "%dx%d", &ww, &hh) == 2 && ww > 64 && hh > 64) { w = ww; h = hh; } }   /* e.g. GR_WINDOW=2340x1080 to test widescreen */
     g_win = SDL_CreateWindow("Gravity Rush (native)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
-                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (getenv("GR_FULLSCREEN") ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));   /* GR_FULLSCREEN=1: borderless full screen at desktop resolution */
     if (g_win) g_has_vulkan = 1;
     else {
         fprintf(stderr, "Vulkan window failed (%s); continuing without Vulkan\n", SDL_GetError());
@@ -233,6 +233,15 @@ static void sample_input(void) {
     g_in.has_motion = has_motion;
     SDL_UnlockMutex(g_in_lock);
 }
+
+/* savedata picker: no UI on desktop. GR_SAVE_PICK=<slot> forces that slot (-1 = cancel), otherwise the runtime auto-picks. */
+int plat_savedata_pick(int mode, const PlatSaveSlot *slots, int n, int focus) {
+    (void)mode; (void)slots; (void)n; (void)focus;
+    const char *e = getenv("GR_SAVE_PICK");
+    if (e && *e) return atoi(e);
+    return PLAT_PICK_AUTO;
+}
+void plat_savedata_abort(void) {}
 
 void plat_get_input(PlatInput *out) {
     SDL_LockMutex(g_in_lock);

@@ -2,6 +2,8 @@
 #include "gxm_internal.h"
 #include "gxm_nids.h"
 #include <chrono>
+#include <mutex>
+#include <unordered_set>
 
 extern void vk_build_vertex_input(VertexProgram &vp, const uint8_t *attrs, uint32_t attr_count, const uint8_t *streams, uint32_t stream_count);
 
@@ -90,7 +92,7 @@ static void x_sceGxmDestroyContext(GuestCtx *c) { Ctx *cx = CTXARG(0); if (cx) {
 static void x_sceGxmCreateRenderTarget(GuestCtx *c) {
     NEED_INIT();
     uint32_t p = ARG(0); if (!p || !ARG(1)) { RET(GXM_ERR_INVALID_POINTER); return; }
-    RenderTargetObj *rt = new RenderTargetObj(); rt->flags = R32(c, p); rt->w = R16(c, p + 4); rt->h = R16(c, p + 6);
+    RenderTargetObj *rt = new RenderTargetObj(); rt->flags = R32(c, p); rt->w = R16(c, p + 4); rt->h = R16(c, p + 6); rt->ms = R16(c, p + 10); GXM_LOGI("CreateRenderTarget %ux%u flags 0x%x scenes %u multisample %u locations 0x%08x", rt->w, rt->h, rt->flags, R16(c, p + 8), rt->ms, R32(c, p + 12));
     W32(c, ARG(1), new_handle(rt, HT_RT)); RET(0);
 }
 static void x_sceGxmDestroyRenderTarget(GuestCtx *c) { auto *rt = get_h<RenderTargetObj>(ARG(0), HT_RT); if (rt) { free_handle(ARG(0)); delete rt; } RET(0); }
@@ -147,6 +149,14 @@ static void x_sceGxmBeginScene(GuestCtx *c) {
         cd.data = 0xF0000000u | ((cd.width & 0xFFFu) << 12) | (cd.height & 0xFFFu);   /* key per size: the game alternates shadow-map sizes, one shared key would recreate the image every scene */
     }
     read_depth(c, ARG(7), dd);
+    { extern int gxm_trace_level(); if (gxm_trace_level()) GXM_LOGI("GXMT: BeginScene api: rt %ux%u ms %u flags 0x%x color 0x%08x %ux%u scale|reg 0x%x lr=0x%08x", rt ? rt->w : 0, rt ? rt->h : 0, rt ? rt->ms : 0, rt ? rt->flags : 0, cd.data, cd.width, cd.height, ARG(6) ? R32(c, ARG(6) + 28) : 0, c->r[14]); }
+    {   /* round 11: every distinct (render target, colour surface, scale mode, depth) pairing once (cap 48): proves on the phone which RT objects / MSAA modes the game really uses */
+        static std::mutex pm; static std::unordered_set<uint64_t> seen; const uint32_t sr = ARG(6) ? R32(c, ARG(6) + 28) : 0;
+        const uint64_t k = ((uint64_t)ARG(2) << 32) ^ ((uint64_t)cd.data * 2654435761u) ^ ((uint64_t)(sr & 0xFF) << 61) ^ ((uint64_t)dd.depth_data << 7);
+        bool nw = false; { std::lock_guard<std::mutex> lk(pm); if (seen.size() < 48) nw = seen.insert(k).second; }
+        if (nw) GXM_LOGI("scene pairing: rt %ux%u ms %u flags 0x%x | color 0x%08x %ux%u stride %u scaleMode %u | depth 0x%08x", rt ? rt->w : 0, rt ? rt->h : 0, rt ? rt->ms : 0, rt ? rt->flags : 0,
+                         cd.data, cd.width, cd.height, cd.stride, sr & 0xFF, dd.valid ? dd.depth_data : 0);
+    }
     cx->fp_enable = true;
     if (!vk_begin_scene(*cx, rt, cd, dd, vs, fs)) { RET(GXM_ERR_DRIVER); return; }
     RET(0);
@@ -195,8 +205,10 @@ static void x_sceGxmSetViewport(GuestCtx *c) {
     Ctx *cx = CTXARG(0); if (!cx) return;
     /* Vita ABI is hard-float: float args arrive in s0..s5 (ctx in r0) */
     cx->vx_off = c->vfp.f[0]; cx->vx_sc = c->vfp.f[1]; cx->vy_off = c->vfp.f[2]; cx->vy_sc = c->vfp.f[3]; cx->vz_off = c->vfp.f[4]; cx->vz_sc = c->vfp.f[5]; cx->viewport_set = true;
+    { extern int gxm_trace_level(); if (gxm_trace_level()) GXM_LOGI("GXMT: SetViewport ctx %p in_scene %d %.1f %.1f %.1f %.1f lr=0x%08x", (void *)cx, (int)cx->in_scene, cx->vx_off, cx->vx_sc, cx->vy_off, cx->vy_sc, c->r[14]); }
 }
-static void x_sceGxmSetRegionClip(GuestCtx *c) { Ctx *cx = CTXARG(0); if (!cx) return; cx->rc_mode = ARG(1); cx->rc_x0 = ARG(2); cx->rc_y0 = ARG(3); cx->rc_x1 = ARG(4); cx->rc_y1 = ARG(5); }
+static void x_sceGxmSetRegionClip(GuestCtx *c) { Ctx *cx = CTXARG(0); if (!cx) return; cx->rc_mode = ARG(1); cx->rc_x0 = ARG(2); cx->rc_y0 = ARG(3); cx->rc_x1 = ARG(4); cx->rc_y1 = ARG(5);
+    { extern int gxm_trace_level(); if (gxm_trace_level()) GXM_LOGI("GXMT: SetRegionClip ctx %p mode %u %u,%u..%u,%u lr=0x%08x", (void *)cx, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), c->r[14]); } }
 static void x_sceGxmSetCullMode(GuestCtx *c) { Ctx *cx = CTXARG(0); if (cx) cx->cull = ARG(1); }
 static void x_sceGxmSetFrontPolygonMode(GuestCtx *c) { Ctx *cx = CTXARG(0); if (cx) cx->poly_front = ARG(1); }
 static void x_sceGxmSetBackPolygonMode(GuestCtx *c) { Ctx *cx = CTXARG(0); if (cx) cx->poly_back = ARG(1); }

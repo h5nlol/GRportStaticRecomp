@@ -436,11 +436,11 @@ static void m_modf(GuestCtx *c) { double ip; double r = modf(D0, &ip); if (ARG(0
 static double dsin_q(double x, uint32_t q) {
     switch (q & 3) { case 0: return sin(x); case 1: return cos(x); case 2: return -sin(x); default: return -cos(x); }
 }
-static void m_Sin(GuestCtx *c) { RETD(dsin_q(D0, ARG(2))); }
-static void m_FSin(GuestCtx *c) { RETF((float)dsin_q(F0, ARG(1))); }
+static void m_Sin(GuestCtx *c) { RETD(dsin_q(D0, ARG(0))); /* fb19: hard-float, qoff in r0 (was stale r2: FP gyro slow+diagonal) */ }
+static void m_FSin(GuestCtx *c) { RETF((float)dsin_q(F0, ARG(0))); }
 static double dlog_b(double x, int32_t b) { return b == 0 ? log(x) : b > 0 ? log10(x) : log2(x); }
-static void m_Log(GuestCtx *c) { RETD(dlog_b(D0, (int32_t)ARG(2))); }
-static void m_FLog(GuestCtx *c) { RETF((float)dlog_b(F0, (int32_t)ARG(1))); }
+static void m_Log(GuestCtx *c) { RETD(dlog_b(D0, (int32_t)ARG(0))); }
+static void m_FLog(GuestCtx *c) { RETF((float)dlog_b(F0, (int32_t)ARG(0))); }
 static void m_Sinh(GuestCtx *c) { RETD(D1 * sinh(D0)); }
 static void m_Cosh(GuestCtx *c) { RETD(D1 * cosh(D0)); }
 

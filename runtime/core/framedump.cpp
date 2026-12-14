@@ -132,3 +132,74 @@ extern "C" const RtExport rt_exports_core_framedump[] = {
     { NID_sceGxmDraw, "sceGxmDraw", ov_Draw },
     { 0, 0, 0 }
 };
+
+/* GR_PROBE=1: debug probe called from patched-in gen code at f_81060aaa entry (float camera update). */
+extern "C" void gr_probe_cam(GuestCtx *c) {
+    static int en = -1; static FILE *f;
+    if (en < 0) { const char *e = getenv("GR_PROBE"); en = e && *e && *e != '0'; if (en) f = fopen("probe_cam.txt", "w"); }
+    if (!en || !f) return;
+    uint32_t th = c->r[0];
+    fprintf(f, "%.4f %08x rate=%08x", (double)rt_time_us() / 1e6, th, R32(c, R32(c, th + 0x1b0)));
+    for (uint32_t o = 0x80; o < 0xc0; o += 4) fprintf(f, " %08x", R32(c, th + o));
+    fprintf(f, "\n"); fflush(f);
+}
+
+/* GR_PROBE_OBJ=1 (debug, attack_timing.md section 13): called from temporary lines at the top of player action updates.
+ * Appends a binary record to probe_obj.bin: f64 time, u32 tag, u32 caller lr, u32 r1 (player), then player[0..0x2c00) and
+ * (*(player+4))[0..0x100). Optional window GR_PROBE_T0 / GR_PROBE_T1 (seconds, log clock). */
+static thread_local int t_probe_logic;   /* set on the thread that runs the player action updates */
+extern "C" void gr_probe_obj(GuestCtx *c, uint32_t tag) {
+    t_probe_logic = 1;
+    static int en = -1; static FILE *f; static double t0 = 0, t1 = 1e9;
+    if (en < 0) {
+        const char *e = getenv("GR_PROBE_OBJ"); en = e && *e && *e != '0';
+        if (const char *a = getenv("GR_PROBE_T0")) t0 = atof(a);
+        if (const char *b = getenv("GR_PROBE_T1")) t1 = atof(b);
+        if (en) f = fopen("probe_obj.bin", "wb");
+    }
+    if (!en || !f) return;
+    double t = (double)rt_time_us() / 1e6;
+    if (t < t0 || t > t1) return;
+    uint32_t pl = c->r[1], sub = R32(c, pl + 4), hdr[3] = { tag, c->r[14], pl };   /* r14 = caller lr */
+    fwrite(&t, 8, 1, f); fwrite(hdr, 4, 3, f);
+    fwrite(c->mem + pl, 1, 0x2c00, f);
+    fwrite(c->mem + sub, 1, 0x100, f);
+    fflush(f);
+}
+/* GR_PROBE_OBJ debug (section 13): gr_probe_chg(c, lr) placed after the calls of an instrumented gen function logs (probe_chg.txt)
+ * the first call site, on the logic thread, after which player+GR_PROBE_WATCH (hex, default c0) changed. site 0 = set player
+ * (r1) + baseline (top of an action update), site 1 = re-baseline only. */
+extern "C" { uint32_t g_probe_pl, g_probe_q[4]; }
+extern "C" void gr_probe_chg(GuestCtx *c, uint32_t site) {
+    static FILE *f; static int en = -1;
+    if (en < 0) { const char *e = getenv("GR_PROBE_OBJ"); en = e && *e && *e != '0'; if (en) f = fopen("probe_chg.txt", "w"); }
+    if (!en || !f) return;
+    static uint32_t wo = 0;
+    if (!wo) { const char *w = getenv("GR_PROBE_WATCH"); wo = w ? (uint32_t)strtoul(w, nullptr, 16) : 0xc0; }
+    if (site == 0) { g_probe_pl = c->r[1]; memcpy(g_probe_q, c->mem + g_probe_pl + wo, 16); return; }
+    if (!g_probe_pl || !t_probe_logic) return;
+    if (site == 1) { memcpy(g_probe_q, c->mem + g_probe_pl + wo, 16); return; }
+    if (memcmp(g_probe_q, c->mem + g_probe_pl + wo, 16)) {
+        float a[4], b[4]; memcpy(a, g_probe_q, 16); memcpy(b, c->mem + g_probe_pl + wo, 16);
+        fprintf(f, "%.4f site=%08x q %.4f %.4f -> %.4f %.4f\n", (double)rt_time_us() / 1e6, site, a[1], a[3], b[1], b[3]);
+        memcpy(g_probe_q, c->mem + g_probe_pl + wo, 16); fflush(f);
+    }
+}
+/* GR_PROBE_WORDS=1 (debug, attack_timing.md section 14 / meta/timing_audit.md): generic probe for temporary gen lines.
+ * gr_probe_words(c, tag, base, off, n) appends "time tag base w[off..off+4n)" (hex words) to probe_words.txt (exe dir).
+ * Optional window GR_PROBE_T0 / GR_PROBE_T1 (seconds, log clock). Safe for any thread (one mutex-free FILE, line-buffered). */
+extern "C" void gr_probe_words(GuestCtx *c, uint32_t tag, uint32_t base, uint32_t off, uint32_t n) {
+    static int en = -1; static FILE *f; static double t0 = 0, t1 = 1e9;
+    if (en < 0) {
+        const char *e = getenv("GR_PROBE_WORDS"); en = e && *e && *e != '0';
+        if (const char *a = getenv("GR_PROBE_T0")) t0 = atof(a);
+        if (const char *b = getenv("GR_PROBE_T1")) t1 = atof(b);
+        if (en) f = fopen("probe_words.txt", "w");
+    }
+    if (!en || !f || !base) return;
+    double t = (double)rt_time_us() / 1e6;
+    if (t < t0 || t > t1) return;
+    char b[2048]; int k = snprintf(b, sizeof b, "%.4f %x %08x", t, tag, base);
+    for (uint32_t i = 0; i < n && k < (int)sizeof b - 12; i++) k += snprintf(b + k, sizeof b - k, " %08x", R32(c, base + off + 4 * i));
+    b[k++] = '\n'; fwrite(b, 1, k, f); fflush(f);
+}

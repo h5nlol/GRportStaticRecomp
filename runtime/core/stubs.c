@@ -2,6 +2,7 @@
  * (savedata on a host dir), Net/NetCtl/Http/Ssl (no network), Np, NpTrophy (signed out, trophies
  * logged), minimal CommonDialog (immediately finished/OK; runtime/media may override). */
 #include "rt.h"
+#include "../platform.h"
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -221,15 +222,70 @@ static void msg_Init(GuestCtx *c) {
  * (SlotInfo {isExist, slotParam*}). The list dialog is auto-answered: LOAD picks the newest existing slot,
  * SAVE picks the focused slot (or the first item). */
 static uint32_t g_sd_mode, g_sd_disp, g_sd_list;
+/* Platform slot picker (plat_savedata_pick, platform.h). LIST dialogs stay RUNNING (status 1) while the platform UI is open; GetStatus polls
+ * it and flips to FINISHED (2) when the player picked a slot (g_sd_picked >= 0) or cancelled (-1). PLAT_PICK_AUTO = no UI -> auto-pick below.
+ * Message/confirm dialogs (mode 3/4/5/6, "overwrite?" / "saved!") stay auto-OK: the Android picker asks the overwrite question itself
+ * before it returns a slot in save mode, so the game never needs its own yes/no. */
+#define SD_MAX_SLOTS 256
+static PlatSaveSlot g_sd_slots[SD_MAX_SLOTS];
+static int g_sd_nslots, g_sd_pickmode, g_sd_pickfocus;
+static int g_sd_picking;          /* a platform picker is open */
+static int g_sd_picked = -9;      /* -9 none yet, -1 cancelled, >= 0 slot id */
+
+static void sd_fill_slot(PlatSaveSlot *o, uint32_t id) {
+    uint8_t sp[SLOTPARAM_SIZE];
+    memset(o, 0, sizeof *o);
+    o->id = (int)id;
+    if (!slot_read_param(id, sp)) return;
+    o->exists = 1;
+    memcpy(o->title, sp + 4, 63);
+    memcpy(o->subtitle, sp + 0x44, 127);
+    memcpy(o->detail, sp + 0xC4, 255);
+    uint16_t dt[6]; memcpy(dt, sp + 0x30C, sizeof dt);
+    if (dt[0]) snprintf(o->date, sizeof o->date, "%02u/%02u/%04u %02u:%02u", dt[1], dt[2], dt[0], dt[3], dt[4]);
+    char ic[65]; memcpy(ic, sp + 0x2C4, 64); ic[64] = 0;
+    if (ic[0]) {   /* "savedata0:xxx.png" or relative: look inside the save dir */
+        const char *r = strchr(ic, ':'); r = r ? r + 1 : ic;
+        char hp[1024]; save_path(hp, sizeof hp, r);
+        struct stat st; if (stat(hp, &st) == 0 && S_ISREG(st.st_mode)) snprintf(o->icon, sizeof o->icon, "%s", hp);
+    }
+}
 static void sd_capture(GuestCtx *c, const char *what) {
     uint32_t p = ARG(0);
     if (!p) { RET(0x80100600); return; }
     g_sd_mode = R32(c, p + 0x50); g_sd_disp = R32(c, p + 0x54); g_sd_list = R32(c, p + 0x5c);
-    RT_LOGI("%s: mode %u disp %u list %08x (auto-finished)", what, g_sd_mode, g_sd_disp, g_sd_list);
-    g_dlg_status[1] = 2; RET(0);
+    if (g_sd_picking) plat_savedata_abort();   /* never orphan an open picker */
+    g_sd_picking = 0; g_sd_picked = -9;
+    g_dlg_status[1] = 2;
+    const char *dis = getenv("GR_SAVE_PICKER"), *ls = getenv("GR_LOAD_SLOT");
+    if (g_sd_mode == 2 && g_sd_list && !(dis && dis[0] == '0') && !(g_sd_disp == 2 && ls && *ls)) {
+        uint32_t items = R32(c, g_sd_list), num = R32(c, g_sd_list + 4), focus = R32(c, g_sd_list + 0xC);
+        bool load = g_sd_disp == 2;
+        g_sd_nslots = 0;
+        for (uint32_t i = 0; i < num && items && g_sd_nslots < SD_MAX_SLOTS; i++) {
+            PlatSaveSlot *o = &g_sd_slots[g_sd_nslots];
+            sd_fill_slot(o, R32(c, items + i * 16));
+            if (load && !o->exists) continue;
+            g_sd_nslots++;
+        }
+        g_sd_pickmode = load ? 2 : 1;
+        g_sd_pickfocus = R32(c, g_sd_list + 8) == 6 ? (int)focus : -1;
+        if (g_sd_nslots > 0) {
+            int r = plat_savedata_pick(g_sd_pickmode, g_sd_slots, g_sd_nslots, g_sd_pickfocus);
+            if (r == PLAT_PICK_PENDING) { g_sd_picking = 1; g_dlg_status[1] = 1; }
+            else if (r != PLAT_PICK_AUTO) g_sd_picked = r;
+        }
+    }
+    RT_LOGI("%s: mode %u disp %u list %08x (%s)", what, g_sd_mode, g_sd_disp, g_sd_list,
+            g_sd_picking ? "RUNNING, platform picker open" : g_sd_picked != -9 ? "finished by platform pick" : "auto-finished");
+    RET(0);
 }
 static void sd_Init(GuestCtx *c) { sd_capture(c, "sceSaveDataDialogInit"); }
 static void sd_Continue(GuestCtx *c) { sd_capture(c, "sceSaveDataDialogContinue"); }
+static void sd_Abort(GuestCtx *c) {
+    if (g_sd_picking) { plat_savedata_abort(); g_sd_picking = 0; g_sd_picked = -1; g_dlg_status[1] = 2; RT_LOGI("savedata: dialog aborted by the game"); }
+    RET(0);
+}
 static bool slot_mtime(uint32_t id, uint64_t *key) {
     uint8_t sp[SLOTPARAM_SIZE];
     if (!slot_read_param(id, sp)) return false;
@@ -241,7 +297,12 @@ static void sd_Result(GuestCtx *c) {
     uint32_t r = ARG(0);
     if (!r) { RET(0x80100600); return; }
     uint32_t slot = 0, items = 0, num = 0, focus = 0;
-    if (g_sd_mode == 2 && g_sd_list) {
+    int cancelled = 0;
+    if (g_sd_mode == 2 && g_sd_list && g_sd_picked != -9) {   /* the player chose in the platform picker */
+        items = R32(c, g_sd_list); num = R32(c, g_sd_list + 4);
+        slot = num && items ? R32(c, items) : 0;
+        if (g_sd_picked < 0) cancelled = 1; else slot = (uint32_t)g_sd_picked;
+    } else if (g_sd_mode == 2 && g_sd_list) {
         items = R32(c, g_sd_list); num = R32(c, g_sd_list + 4);
         if (R32(c, g_sd_list + 8) == 6) focus = R32(c, g_sd_list + 0xC);
         slot = num && items ? R32(c, items) : 0;
@@ -251,31 +312,48 @@ static void sd_Result(GuestCtx *c) {
                 uint32_t id = R32(c, items + i * 16); uint64_t k;
                 if (slot_mtime(id, &k) && (!any || k > best)) { any = true; best = k; slot = id; }
             }
+            /* GR_LOAD_SLOT=N (launcher save picker): load slot N instead of the newest, if it is listed and exists */
+            const char *ls = getenv("GR_LOAD_SLOT");
+            if (ls && *ls) {
+                uint32_t want = (uint32_t)strtoul(ls, NULL, 10); uint64_t k;
+                for (uint32_t i = 0; i < num; i++)
+                    if (R32(c, items + i * 16) == want && slot_read_param(want, (uint8_t[SLOTPARAM_SIZE]){0}) && slot_mtime(want, &k)) { slot = want; break; }
+                RT_LOGI("savedata: GR_LOAD_SLOT=%s -> slot %u", ls, slot);
+            }
         } else {                          /* SAVE: focused slot if listed */
             for (uint32_t i = 0; i < num; i++) if (R32(c, items + i * 16) == focus) slot = focus;
         }
     }
-    W32(c, r, g_sd_mode); W32(c, r + 4, 0); W32(c, r + 8, 1); W32(c, r + 0xC, slot);
+    W32(c, r, g_sd_mode); W32(c, r + 4, cancelled ? 1 : 0); W32(c, r + 8, cancelled ? 0 : 1); W32(c, r + 0xC, slot);
     uint32_t si = R32(c, r + 0x10);
     int exists = 0;
-    if (si) {
+    if (si && !cancelled) {
         uint8_t spd[SLOTPARAM_SIZE];
         exists = slot_read_param(slot, spd);
         W32(c, si, exists);
         uint32_t sp = R32(c, si + 4);
         if (sp && exists) memcpy(G2H(sp), spd, SLOTPARAM_SIZE);
     }
-    RT_LOGI("sceSaveDataDialogGetResult: mode %u -> slot %u exists %d", g_sd_mode, slot, exists);
+    RT_LOGI("sceSaveDataDialogGetResult: mode %u -> %s slot %u exists %d", g_sd_mode, cancelled ? "CANCELLED" : "picked", slot, exists);
     RET(0);
 }
 static void nc_Init(GuestCtx *c) { dlg_init(c, 2, "sceNetCheckDialogInit"); }
 static void tr_Init(GuestCtx *c) { dlg_init(c, 3, "sceNpTrophySetupDialogInit"); }
 static void msg_Status(GuestCtx *c) { RET(g_dlg_status[0]); }
-static void sd_Status(GuestCtx *c) { RET(g_dlg_status[1]); }
+static void sd_Status(GuestCtx *c) {
+    if (g_sd_picking && g_dlg_status[1] == 1) {
+        int r = plat_savedata_pick(g_sd_pickmode, g_sd_slots, g_sd_nslots, g_sd_pickfocus);
+        if (r != PLAT_PICK_PENDING) {
+            g_sd_picking = 0; g_sd_picked = r == PLAT_PICK_AUTO ? -1 : r; g_dlg_status[1] = 2;
+            RT_LOGI("savedata: platform picker answered %d", g_sd_picked);
+        }
+    }
+    RET(g_dlg_status[1]);
+}
 static void nc_Status(GuestCtx *c) { RET(g_dlg_status[2]); }
 static void tr_Status(GuestCtx *c) { RET(g_dlg_status[3]); }
 static void msg_Term(GuestCtx *c) { g_dlg_status[0] = 0; RET(0); }
-static void sd_Term(GuestCtx *c) { g_dlg_status[1] = 0; RET(0); }
+static void sd_Term(GuestCtx *c) { if (g_sd_picking) { plat_savedata_abort(); g_sd_picking = 0; } g_dlg_status[1] = 0; RET(0); }
 static void nc_Term(GuestCtx *c) { g_dlg_status[2] = 0; RET(0); }
 static void tr_Term(GuestCtx *c) { g_dlg_status[3] = 0; RET(0); }
 static void msg_Result(GuestCtx *c) {
@@ -285,7 +363,7 @@ static void msg_Result(GuestCtx *c) {
 }
 static void nc_Result(GuestCtx *c) { if (ARG(0)) W32(c, ARG(0), 1); RET(0); }   /* USER_CANCELED */
 static void tr_Result(GuestCtx *c) { if (ARG(0)) W32(c, ARG(0), 0); RET(0); }
-static void sd_SubStatus(GuestCtx *c) { RET(2); }
+static void sd_SubStatus(GuestCtx *c) { sd_Status(c); }   /* RUNNING while the platform picker is open: the game checks SubStatus before GetResult, RET(2) made it auto-load the newest save behind the picker (fb s25_16) */
 
 const RtExport rt_exports_core_stubs[] = {
     E(sceSysmoduleLoadModule, sm_Load), E(sceSysmoduleUnloadModule, ret0), E(sceSysmoduleIsLoaded, sm_IsLoaded),
@@ -332,7 +410,7 @@ const RtExport rt_exports_core_stubs[] = {
     E(sceCommonDialogUpdate, ret0), E(sceCommonDialogSetConfigParam, ret0),
     E(sceMsgDialogInit, msg_Init), E(sceMsgDialogGetStatus, msg_Status), E(sceMsgDialogGetResult, msg_Result), E(sceMsgDialogTerm, msg_Term),
     E(sceSaveDataDialogInit, sd_Init), E(sceSaveDataDialogGetStatus, sd_Status), E(sceSaveDataDialogGetResult, sd_Result),
-    E(sceSaveDataDialogTerm, sd_Term), E(sceSaveDataDialogAbort, ret0), E(sceSaveDataDialogContinue, sd_Continue),
+    E(sceSaveDataDialogTerm, sd_Term), E(sceSaveDataDialogAbort, sd_Abort), E(sceSaveDataDialogContinue, sd_Continue),
     E(sceSaveDataDialogFinish, ret0), E(sceSaveDataDialogSubClose, ret0), E(sceSaveDataDialogGetSubStatus, sd_SubStatus),
     E(sceNetCheckDialogInit, nc_Init), E(sceNetCheckDialogGetStatus, nc_Status), E(sceNetCheckDialogGetResult, nc_Result),
     E(sceNetCheckDialogTerm, nc_Term), E(sceNetCheckDialogAbort, ret0),

@@ -82,6 +82,10 @@ struct VkS {
     VkPhysicalDeviceFeatures feats{}; bool have_clip_distance = false, have_fill_nonsolid = false, have_mirror_clamp = false, have_fmt_list = false;
     bool headless = false;
     int fbf_mode = 2;                 /* framebuffer fetch path: 1 = rasterization-order attachment access, 2 = self-dependency + by-region barrier */
+    bool fbf_barrier = false;         /* path A + by-region barrier before each fb_fetch draw (self-dependency in fbf passes); default on Adreno (GXM_FBF_BARRIER=0 off, =1 on any path-A GPU) */
+    bool dsb = false;                 /* round 12: fb_fetch via dual-source blending (dualSrcBlend + fragmentStoresAndAtomics; GXM_FBF_DSB=0 disables) */
+    VkBuffer fbf_flags = VK_NULL_HANDLE; Alloc fbf_flags_mem{}; volatile uint32_t *fbf_flags_ptr = nullptr;   /* set 0 binding 1: per-shader non-affine flags written by the variants */
+    int roaa_ds = 0;                  /* rasterization-order attachment access for depth (bit0) / stencil (bit1) on path A (GXM_ROA_DS=0 disables) */
     std::mutex queue_mu;
     /* ring */
     VkBuffer ring = VK_NULL_HANDLE; Alloc ring_mem; uint8_t *ring_ptr = nullptr;
@@ -119,7 +123,7 @@ uint32_t vkc_wide_full_w();                     /* host width of a widened (or, 
 static inline bool vkc_aspect_narrow() { return g_wide_aspect > 0.0f && g_wide_aspect < 1.74f; }   /* GR_ASPECT narrower than 16:9 (e.g. 4:3): HUD is scaled down uniformly to fit the width */
 extern thread_local int g_cur_slot;      /* slot being recorded by this thread (-1 = none): every guest thread that renders owns its own scene + slot */
 extern std::recursive_mutex g_be_mu;   /* backend caches (textures, pipelines, render targets, ring head) are shared: held during every scene/draw call */
-struct GxmProf { std::atomic<uint64_t> pipe_us{0}, pipes{0}, tex_us{0}, texs{0}, hash_us{0}, sync_us{0}, slot_us{0}, ring_us{0}, draws{0}, scenes{0}, split{0}, wb_us{0}, acq_us{0}, pcbwait_us{0}, presq_us{0}, draw_us{0}, begin_us{0}, end_us{0}, setl_us{0}, ucp_us{0}, desc_us{0}, tex_bind_us{0}, s_idx{0}, pre_us{0}, s_ubvb{0}, s_pipe{0}, s_rec{0}, vis_q{0}, vis_over{0}, vis_zero{0}, vis_total{0}, split_self{0}, split_fbf{0}, split_ring{0}, split_area{0}, area_passes{0}, tap_n{0}, tap_kb{0}, crop_n{0}, crop_kb{0}, ub_checked{0}, ub_late{0}, ub_late_def{0}, tap_direct{0}, submits{0}, merged{0}, ub_bytes{0}; };
+struct GxmProf { std::atomic<uint64_t> pipe_us{0}, pipes{0}, tex_us{0}, texs{0}, hash_us{0}, sync_us{0}, slot_us{0}, ring_us{0}, draws{0}, scenes{0}, split{0}, wb_us{0}, acq_us{0}, pcbwait_us{0}, presq_us{0}, draw_us{0}, begin_us{0}, end_us{0}, setl_us{0}, ucp_us{0}, desc_us{0}, tex_bind_us{0}, s_idx{0}, pre_us{0}, s_ubvb{0}, s_pipe{0}, s_rec{0}, vis_q{0}, vis_over{0}, vis_zero{0}, vis_total{0}, split_self{0}, split_fbf{0}, split_ring{0}, split_area{0}, area_passes{0}, tap_n{0}, tap_kb{0}, crop_n{0}, crop_kb{0}, ub_checked{0}, ub_late{0}, ub_late_def{0}, tap_direct{0}, submits{0}, merged{0}, ub_bytes{0}, dlost{0}, split_fbfs{0}; };
 extern GxmProf g_prof;
 
 /* core -> draw */

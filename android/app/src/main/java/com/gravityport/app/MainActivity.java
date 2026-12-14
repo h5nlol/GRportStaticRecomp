@@ -25,6 +25,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.TextView;
@@ -34,6 +35,7 @@ import android.app.AlertDialog;
 import androidx.core.content.FileProvider;
 
 import java.io.File;
+import java.util.ArrayList;
 
 /** Base game activity. The concrete subclasses (Game30Activity / Game60Activity) load the matching native library
  *  (they differ only in the generated game code: stock 30 fps or the 60 fps patch set); the JNI methods below are
@@ -57,7 +59,44 @@ public class MainActivity extends NativeActivity {
         runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
     }
 
+    // ---- savedata slot picker (native plat_savedata_pick -> here -> nativePickResult) ----
+    private native void nativePickResult(int slot);
+    private SavePicker savePicker;
+
+    /** Called from native code (any thread): open the Load / Save slot list over the game. mode 1 = save, 2 = load. */
+    public void showSavePicker(final int mode, final int focus, final int[] ids, final int[] exists, final String[] titles, final String[] subs,
+                               final String[] details, final String[] dates, final String[] icons) {
+        runOnUiThread(() -> {
+            if (savePicker != null) savePicker.dismiss();
+            if (gameMenu != null && gameMenu.isOpen()) gameMenu.close();
+            final SavePicker[] self = new SavePicker[1];
+            self[0] = new SavePicker(this, mode, focus, ids, exists, titles, subs, details, dates, icons, slot -> {
+                if (savePicker == self[0]) savePicker = null;
+                applyImmersiveMode();
+                nativePickResult(slot);
+            });
+            savePicker = self[0];
+            savePicker.show();
+        });
+    }
+
+    /** Called from native code: the game aborted the dialog */
+    public void hideSavePicker() {
+        runOnUiThread(() -> {
+            if (savePicker != null) savePicker.dismiss();
+            savePicker = null;
+        });
+    }
+
+    /** Called from native code (gamepad / D-pad / Back while the picker is open): SavePicker.UP.. CANCEL */
+    public void pickerKey(final int cmd) {
+        runOnUiThread(() -> {
+            if (savePicker != null) savePicker.key(cmd);
+        });
+    }
+
     private native void nativeFlushLog();
+    private native void nativeLogLine(String s);
     private native String nativeGetLogPath();
     private native void nativeSetDisplayRotation(int rotation);
     private native void nativeRecenterMotion();
@@ -129,6 +168,8 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        CrashDiag.onAppStart(this);   // before the native thread rotates gravityport.log
+        CrashDiag.installHandler(this, s -> { try { nativeLogLine(s); } catch (Throwable ignored) { } });
         extractShaders();   // before the native thread starts
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -137,43 +178,14 @@ public class MainActivity extends NativeActivity {
         registerDisplayRotationListener();
         pushDisplayRotation();
         scheduleOverlayControls();
+        registerBackHandler();
+        getWindow().getDecorView().post(this::setupGameMenu);
+        showLoadingOverlay();
     }
 
-    /** Copies assets/shaders/* to <files>/shaders when the APK changed (stamp = package lastUpdateTime), so shader updates ship in the APK only. */
+    /** Fallback: the launcher's loading screen normally extracts the shaders (with progress); this is a no-op when they are current. */
     private void extractShaders() {
-        try {
-            File dir = getExternalFilesDir(null);
-            if (dir == null) return;
-            File out = new File(dir, "shaders");
-            out.mkdirs();
-            String stamp = String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime);
-            File sf = new File(out, ".apkstamp");
-            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(sf))) {
-                if (stamp.equals(r.readLine())) return;
-            } catch (java.io.IOException ignored) {
-            }
-            String[] names = getAssets().list("shaders");
-            if (names == null || names.length == 0) return;
-            byte[] buf = new byte[65536];
-            for (String n : names) {
-                try (java.io.InputStream in = getAssets().open("shaders/" + n);
-                     java.io.OutputStream os = new java.io.FileOutputStream(new File(out, n))) {
-                    int k;
-                    while ((k = in.read(buf)) > 0) os.write(buf, 0, k);
-                }
-            }
-            try (java.io.InputStream in = getAssets().open("meta/functions.json");
-                 java.io.OutputStream os = new java.io.FileOutputStream(new File(metaDir(dir), "functions.json"))) {
-                int k;
-                while ((k = in.read(buf)) > 0) os.write(buf, 0, k);
-            } catch (java.io.IOException ignored) {   // symbol names are optional (crash reports only)
-            }
-            try (java.io.FileWriter w = new java.io.FileWriter(sf)) {
-                w.write(stamp);
-            }
-        } catch (Exception e) {
-            android.util.Log.e("GravityPort", "shader extract failed: " + e);
-        }
+        ShaderStore.ensure(this, null);
     }
 
     private static File metaDir(File dir) {
@@ -240,7 +252,28 @@ public class MainActivity extends NativeActivity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try { nativeLogLine("Java onTrimMemory level=" + level); } catch (Throwable ignored) { }
+        android.util.Log.w("GravityPort", "onTrimMemory level=" + level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        try { nativeLogLine("Java onLowMemory"); } catch (Throwable ignored) { }
+        android.util.Log.w("GravityPort", "onLowMemory");
+    }
+
+    @Override
+    protected void onStop() {
+        try { nativeFlushLog(); } catch (Throwable ignored) { }
+        super.onStop();
+    }
+
+    @Override
     protected void onPause() {
+        try { nativeFlushLog(); } catch (Throwable ignored) { }
         if (touchControls != null) touchControls.hide();
         setGameState(false);
         fpsHandler.removeCallbacksAndMessages(null);
@@ -251,6 +284,12 @@ public class MainActivity extends NativeActivity {
     protected void onDestroy() {
         if (touchControls != null) touchControls.hide();
         fpsHandler.removeCallbacksAndMessages(null);
+        loadHandler.removeCallbacksAndMessages(null);
+        if (gameMenu != null) gameMenu.dismissNow();
+        if (loadingPopup != null) {
+            try { loadingPopup.dismiss(); } catch (IllegalArgumentException ignored) { }
+            loadingPopup = null;
+        }
         if (fpsPopup != null) {
             try { fpsPopup.dismiss(); } catch (IllegalArgumentException ignored) { }
             fpsPopup = null;
@@ -495,6 +534,67 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** newest <files>/gxm_drawlog_N.txt written by the native draw ring, or null */
+    private File latestCapture() {
+        File dir = getExternalFilesDir(null);
+        File[] fs = dir == null ? null : dir.listFiles((d, n) -> n.startsWith("gxm_drawlog_") && n.endsWith(".txt"));
+        File best = null;
+        if (fs != null) for (File f : fs) if (f.length() > 0 && (best == null || f.lastModified() > best.lastModified())) best = f;
+        return best;
+    }
+
+    /** Menu item: asks the native draw ring (GXM_DRAWRING=1 via Settings > Graphics debug) to dump the last ~2 s of draw calls. Use right after the effect was on screen. */
+    private void captureEffectsLog() {
+        File dir = getExternalFilesDir(null);
+        boolean on = false;
+        try {
+            File st = new File(dir, "gr_settings.txt");
+            if (st.exists()) on = new String(java.nio.file.Files.readAllBytes(st.toPath())).contains("GXM_DRAWRING=1");
+        } catch (Exception ignored) {
+        }
+        if (dir == null || !on) {
+            Toast.makeText(this, "Enable Settings > Graphics debug > Effects capture first, then restart the game", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final long asked = System.currentTimeMillis() - 1000;
+        try {
+            new File(dir, "gxm_trigger").createNewFile();
+            Toast.makeText(this, "Capturing effects log... close the menu; it will open a share screen", Toast.LENGTH_LONG).show();
+        } catch (java.io.IOException e) {
+            Toast.makeText(this, "Capture failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        // ponytail: poll for the native dump (written a few frames after the menu closes), 20 s cap
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            int tries = 0;
+            @Override public void run() {
+                File cap = latestCapture();
+                if (cap != null && cap.lastModified() >= asked && !new File(dir, "gxm_trigger").exists()) {
+                    h.postDelayed(() -> shareCapture(cap), 500);   // let the writer finish
+                } else if (++tries < 40) {
+                    h.postDelayed(this, 500);
+                } else {
+                    Toast.makeText(MainActivity.this, "Effects capture not written; make sure the game is running (menu closed) and try again", Toast.LENGTH_LONG).show();
+                }
+            }
+        }, 500);
+    }
+
+    private void shareCapture(File cap) {
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", cap);
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+            i.putExtra(Intent.EXTRA_SUBJECT, "Gravity Rush effects capture");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "Share effects capture"));
+        } catch (IllegalArgumentException | ActivityNotFoundException e) {
+            Toast.makeText(this, "Unable to share capture: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
     // ---------------------------------------------------------------- FPS overlay
     private boolean fpsOverlayWanted() {
         return getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).getBoolean(LauncherActivity.P_FPS, false);
@@ -559,56 +659,78 @@ public class MainActivity extends NativeActivity {
         fpsHandler.postDelayed(this::tickFps, 500);
     }
 
-    // ---------------------------------------------------------------- game menu (back long-press) and exit
-    /** Called from native code (any thread) when Back is held. */
+    // ---------------------------------------------------------------- game menu (slide-in panel) and exit
+    private GameMenu gameMenu;
+    private PopupWindow loadingPopup;
+    private boolean loadingDone;
+
+    private void setupGameMenu() {
+        if (isFinishing() || isDestroyed()) return;
+        final View decor = getWindow().getDecorView();
+        if (decor.getWindowToken() == null || decor.getWidth() <= 0) {
+            decor.postDelayed(this::setupGameMenu, 100);
+            return;
+        }
+        if (gameMenu == null) {
+            gameMenu = new GameMenu(this, new GameMenu.Host() {
+                @Override public boolean fpsOn() { return fpsOverlayWanted(); }
+                @Override public void setFps(boolean on) { setFpsOverlayWanted(on); }
+                @Override public boolean hideOverlay() { return hideOverlayButtons(); }
+                @Override public void setHideOverlay(boolean hide) { applyHideOverlay(hide); }
+                @Override public String touchMode() { return MainActivity.this.touchMode(); }
+                @Override public void setTouchMode(String mode) {
+                    getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).edit().putString(LauncherActivity.P_TOUCH, mode).apply();
+                    updateTouchControls();
+                }
+                @Override public void recenter() { recenterGyro(); }
+                @Override public void shareLog() { shareLogFile(); }
+                @Override public void captureEffects() { captureEffectsLog(); }
+                @Override public void openLauncherSettings() { confirmLeave(true); }
+                @Override public void quitToLauncher() { confirmLeave(false); }
+                @Override public void quitGame() { confirmQuit(); }
+                @Override public void onMenuClosed() { applyImmersiveMode(); }
+            });
+        }
+        gameMenu.attachStrip();
+    }
+
+    /** Back gesture / button: toggles the menu. API 33+ uses the (predictive-back aware) OnBackInvokedCallback, older versions the native key handler / onBackPressed. */
+    private void registerBackHandler() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        () -> showGameMenuUi());
+            } catch (Throwable t) {
+                android.util.Log.w("GravityPort", "back callback: " + t);
+            }
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        showGameMenuUi();
+    }
+
+    /** Called from native code (any thread) when Back is pressed/held (API < 33). */
     public void showGameMenu() {
         runOnUiThread(this::showGameMenuUi);
     }
 
     private void showGameMenuUi() {
-        if (isFinishing() || isDestroyed() || (menuDialog != null && menuDialog.isShowing())) {
+        if (isFinishing() || isDestroyed()) return;
+        if (savePicker != null && savePicker.isOpen()) {   // Back while the slot list is open = cancel / step back
+            savePicker.key(SavePicker.CANCEL);
             return;
         }
-        final boolean fps = fpsOverlayWanted();
-        String[] items = {
-                getString(R.string.menu_resume),
-                getString(fps ? R.string.menu_fps_off : R.string.menu_fps_on),
-                getString(R.string.recenter_gyro),
-                getString(R.string.share_log),
-                "Touch controls: " + touchMode() + "  (tap to change)",
-                hideOverlayButtons() ? "Show overlay buttons (Share Log / Recenter)" : "Hide overlay buttons (Share Log / Recenter)",
-                getString(R.string.menu_settings),
-                getString(R.string.menu_quit)
-        };
-        menuDialog = new AlertDialog.Builder(this)
-                .setTitle(R.string.app_name)
-                .setItems(items, (d, which) -> {
-                    switch (which) {
-                        case 1: setFpsOverlayWanted(!fps); break;
-                        case 2: recenterGyro(); break;
-                        case 3: shareLogFile(); break;
-                        case 4: cycleTouchMode(); break;
-                        case 5: toggleHideOverlay(); break;
-                        case 6: openSettings(); break;
-                        case 7: confirmQuit(); break;
-                        default: break;
-                    }
-                })
-                .setOnDismissListener(d -> applyImmersiveMode())
-                .create();
-        menuDialog.show();
+        if (gameMenu == null) {
+            setupGameMenu();
+            if (gameMenu == null) return;
+        }
+        gameMenu.toggle();
     }
 
-    private void cycleTouchMode() {
-        String m = touchMode();
-        String next = m.equals("auto") ? "on" : (m.equals("on") ? "off" : "auto");
-        getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).edit().putString(LauncherActivity.P_TOUCH, next).apply();
-        updateTouchControls();
-        Toast.makeText(this, "Touch controls: " + next, Toast.LENGTH_SHORT).show();
-    }
-
-    private void toggleHideOverlay() {
-        boolean hide = !hideOverlayButtons();
+    private void applyHideOverlay(boolean hide) {
         getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE).edit().putBoolean(LauncherActivity.P_HIDE_OVERLAY, hide).apply();
         if (hide) {
             if (shareOverlayPopup != null) {
@@ -617,45 +739,111 @@ public class MainActivity extends NativeActivity {
             }
         } else {
             showOverlayControls();
+            if (gameMenu != null) gameMenu.bringToFront();
         }
     }
 
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert);
+    }
+
     private void confirmQuit() {
-        new AlertDialog.Builder(this)
+        dialog()
                 .setTitle(R.string.menu_quit)
                 .setMessage(R.string.menu_quit_confirm)
-                .setPositiveButton(R.string.menu_quit, (d, w) -> quitGame(false))
+                .setPositiveButton(R.string.menu_quit, (d, w) -> quitGame(false, false))
                 .setNegativeButton(R.string.menu_cancel, null)
                 .setOnDismissListener(d -> applyImmersiveMode())
                 .show();
     }
 
-    private void openSettings() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.menu_settings)
+    /** Quit to the launcher home (or its settings page). The game process is killed (guest threads cannot be unwound). */
+    private void confirmLeave(boolean settings) {
+        dialog()
+                .setTitle(settings ? R.string.menu_settings : R.string.menu_launcher)
                 .setMessage(R.string.menu_settings_confirm)
-                .setPositiveButton(R.string.menu_settings, (d, w) -> quitGame(true))
+                .setPositiveButton(settings ? R.string.menu_settings : R.string.menu_launcher, (d, w) -> quitGame(true, settings))
                 .setNegativeButton(R.string.menu_cancel, null)
                 .setOnDismissListener(d -> applyImmersiveMode())
                 .show();
     }
 
-    /** Ends the game process (the guest threads cannot be unwound). Optionally returns to the settings screen. */
-    private void quitGame(boolean toSettings) {
+    /** Ends the game process (the guest threads cannot be unwound). Optionally returns to the launcher. */
+    private void quitGame(boolean toLauncher, boolean settingsPage) {
         try {
             nativeFlushLog();
         } catch (UnsatisfiedLinkError ignored) {
         }
-        if (toSettings) {
+        if (toLauncher) {
             Intent i = new Intent(this, LauncherActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             i.putExtra(LauncherActivity.EXTRA_SHOW_SETTINGS, true);
+            if (settingsPage) i.putExtra(LauncherActivity.EXTRA_SCREEN, "settings");
             startActivity(i);
         } else {
             finishAndRemoveTask();
         }
         new Handler(Looper.getMainLooper()).postDelayed(() -> Process.killProcess(Process.myPid()), 350);
     }
+
+    // ---------------------------------------------------------------- start-up overlay (covers the black boot period until the first frame is presented)
+    private void showLoadingOverlay() {
+        if (loadingDone) return;
+        final View decor = getWindow().getDecorView();
+        decor.post(new Runnable() {
+            @Override public void run() {
+                if (loadingDone || isFinishing() || isDestroyed() || loadingPopup != null) return;
+                if (decor.getWindowToken() == null || decor.getWidth() <= 0) {
+                    decor.postDelayed(this, 100);
+                    return;
+                }
+                FrameLayout f = new FrameLayout(MainActivity.this);
+                f.setBackground(new Ui.Bg());
+                LinearLayout col = new LinearLayout(MainActivity.this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setGravity(Gravity.CENTER_HORIZONTAL);
+                col.addView(Ui.logo(MainActivity.this, 96, false));
+                File ext = getExternalFilesDir(null);
+                boolean cached = ext != null && new File(ext, "pipeline_cache.bin").length() > 4096;
+                TextView t = Ui.caps(MainActivity.this, cached ? "Starting game" : "Building shader cache", 13, Ui.DIM2);
+                t.setPadding(dpToPx(2), dpToPx(22), 0, 0);
+                col.addView(t);
+                Ui.Bar bar = new Ui.Bar(MainActivity.this);
+                bar.indeterminate = true;
+                LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(dpToPx(200), dpToPx(2));
+                bl.topMargin = dpToPx(18);
+                col.addView(bar, bl);
+                f.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+                PopupWindow p = new PopupWindow(f, decor.getWidth(), decor.getHeight(), false);
+                p.setTouchable(false);
+                p.setClippingEnabled(false);
+                p.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                try {
+                    p.showAtLocation(decor, Gravity.TOP | Gravity.START, 0, 0);
+                } catch (RuntimeException e) {
+                    return;
+                }
+                loadingPopup = p;
+                final long t0 = SystemClock.elapsedRealtime();
+                final long base = safePresentCount();
+                loadHandler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (loadingPopup == null) return;
+                        boolean first = safePresentCount() > base + 2;
+                        if (first || SystemClock.elapsedRealtime() - t0 > 120000) {
+                            loadingDone = true;
+                            try { loadingPopup.dismiss(); } catch (RuntimeException ignored) { }
+                            loadingPopup = null;
+                            return;
+                        }
+                        loadHandler.postDelayed(this, 250);
+                    }
+                }, 250);
+            }
+        });
+    }
+
+    private final Handler loadHandler = new Handler(Looper.getMainLooper());
 
     private int dpToPx(int dp) {
         return Math.round(TypedValue.applyDimension(

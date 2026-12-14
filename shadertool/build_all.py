@@ -58,6 +58,7 @@ def main():
     print(f'{ok}/{len(recs)} shaders translated, validated ({time.time() - t0:.0f}s)')
     for r in recs:
         if not r['ok']: print('FAIL', r['hash'], r.get('error', '')[:200])
+    import dsb; dsb.main()   # round 12: <hash>.dsb.spv dual-source-blend variants of the fb_fetch shaders (runtime GXM_FBF_DSB)
 
 
 if __name__ == '__main__':

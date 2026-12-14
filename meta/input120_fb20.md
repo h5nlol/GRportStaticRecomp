@@ -1,0 +1,22 @@
+# 120 fps Missed Jump Input Diagnosis (fb20)
+
+## Candidate Verdict
+**Candidate 3** (level-only sampling drops Android key/touch events between polls; compounded by `sceCtrlReadBufferPositive` returning 1 live sample instead of buffering).
+- **Candidate 1 ruled out**: `s1_display_cap_flag` (`0x81006992`) disables `sceDisplayWaitSetFrameBufMulti(2)` (`decomp_000.c:7806`); `FUN_8114ec2c` (`0x8114ec2c`, `decomp_005.c:1477-1542`) runs 1 poll + 1 logic step (`DAT_81528280 = 1/120`, `DAT_81528288 = 625`) + 1 render per frame, not 2 sub-steps per 60 Hz tick. Held-sample repeats only fire 1 edge on poll 1 as intended.
+- **Candidate 2 ruled out**: `meta/patches_120fps.json` does not modify `FUN_813df08c`, `FUN_81152d08`, `FUN_811531d0`, or `FUN_811a9d44`. When Jump is disallowed (`player+0x2a1c == 0`), consumers (`decomp_018.c:36695, 39888`) skip without clearing `player+0x2a18`.
+- **Candidate 4 ruled out**: `FUN_81152d08` (`0x81152d08`, `decomp_005.c:6688-6705`) accumulates hold duration in seconds (`+= DAT_81528280`) and `FUN_811a9d44` (`0x811a9d44`, `decomp_006.c:57219-57245`) buffers presses in 75 kHz ticks (`+= DAT_81528288`, `< 0x445c` = 233 ms), not frame counts.
+
+## Exact Code Path
+1. **Android level-only write**: `gr_platform_handle_input_event` (`android/app/src/main/cpp/platform_android.cpp:1056-1060`) sets `g_key_buttons |= bit` on `AKEY_EVENT_ACTION_DOWN` and immediately clears `g_key_buttons &= ~bit` on `UP`; `nativeTouchButton` (`platform_android.cpp:1743-1745`) only defers release (`kVkMinHoldUs = 90000`, lines 282-283, 417-418) for virtual Circle/Triangle (`id == 1 || id == 3`), NOT Cross (`id == 0`) or physical buttons.
+2. **Level-only poll**: `plat_get_input` (`platform_android.cpp:1497-1510`) -> `get_input` (`runtime/input/input.c:77-81`) -> `ctrl_buf` / `sceCtrlReadBufferPositive_` (`input.c:559-567, 1144-1145`) copies `g_snap.input.buttons` and returns `RET(1)` (ignoring `count = 8`). Any `DOWN`+`UP` arriving between two polls (or short tap < 8.3 ms / bursty frame timing) is missed.
+3. **Game pad pipeline**: `FUN_8114ec2c` (`decomp_005.c:1496`) -> `FUN_81153c3c` (`0x81153c3c`, `decomp_005.c:7770`) -> `FUN_81003d72` (`0x81003d72`, `decomp_000.c:5146`) -> `FUN_813df08c` (`0x813df08c`, `decomp_017.c:346-353`, `sceCtrlReadBufferPositive(0, buf, 8)`) -> `FUN_811531b2` (`0x811531b2`) -> `FUN_81152d08` (`0x81152d08`, `decomp_005.c:6672`) -> `FUN_811531d0` (`0x811531d0`, `decomp_005.c:7019`) -> `FUN_811a9d44` (`0x811a9d44`, `decomp_006.c:57219-57245`), which sets `player+0x2a18 = 0` for `PlayerActionJumpTakeoff` (`0x40001`, `decomp_018.c:36695, 39888`).
+
+## Minimal Fix Proposal (Button Sampling Only)
+- **Where**: `android/app/src/main/cpp/platform_android.cpp` (`gr_platform_handle_input_event` L1056-1060, `nativeTouchButton` L1743-1745, `synth_update_locked` L416-448) — do **not** clear a latch inside `plat_get_input`, because `motion_thread` (`input.c:811`, ~250 Hz) and `touch_data` (`input.c:673`) also call `get_input`.
+- **What**: Generalize `g_vk_hold`/`kVkMinHoldUs` to a per-button press latch (`g_btn_down_us[32]`, `g_btn_hold_mask`) for all `PLAT_BTN_*` bits from keys, hat axes, and virtual buttons: on any `0 -> 1` transition record `g_btn_down_us[bit] = now`; on `UP`, if `now - g_btn_down_us[bit] < 20000` us (>= 2 frames at 120 Hz / > 1 60 Hz tick), keep the bit ORed into `g_snap.input.buttons` inside `synth_update_locked` until `20000` us have elapsed (or also latch `g_pending_btn_press` cleared only by `ctrl_buf` in `input.c:559` so hitches > 20 ms cannot drop a press either).
+- **Scope**: Touches button bitmask latching only; zero changes to sticks, gyro/float, or camera/turn paths.
+
+## Implemented
+- `platform_android.cpp`, end of `synth_update_locked`: per-bit press latch over the merged button mask (keys | hat axes | virtual buttons incl. Cross). A rising bit records `now`; after release it stays ORed into `g_snap.input.buttons` until `GR_BTN_LATCH_US` (default 20000) has elapsed. Cleared only there, never in `plat_get_input`. `GR_BTN_LATCH=0` disables. The existing 90 ms Circle/Triangle `g_vk_hold` is kept unchanged (it runs earlier, the latch layers on top).
+- Edges are detected in `synth_update_locked`, which every key/axis/touch-button event already calls, so no event handler was touched. No stick/gyro/float/camera code changed.
+- Compile check: `ninja CMakeFiles/gravityport.dir/platform_android.cpp.o` in `android/nativebuild/arm64-rel120` OK (no gen units, no lock needed). Not tested on device.

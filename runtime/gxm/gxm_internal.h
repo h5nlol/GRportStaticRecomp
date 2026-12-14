@@ -127,6 +127,9 @@ struct Program {
     uint32_t tex_used = 0;                       /* bitmask of sampler units used */
     uint32_t cube_mask = 0;                      /* bitmask of cube samplers */
     VkShaderModule module = VK_NULL_HANDLE;
+    VkShaderModule dsb_module = VK_NULL_HANDLE;   /* round 12: fb_fetch shaders: dual-source-blend variant (<hash>.dsb.spv, shadertool/dsb.py) */
+    bool dsb_bad = false;                        /* the variant reported a non-affine use of the destination colour -> input-attachment path */
+    bool dsb_nf = false;                         /* round 13: the NaN-safe variant sanitised a NaN/Inf blend term (flag bit 1; logged once, path unchanged) */
     bool fallback = false;                       /* missing spv -> fallback module */
     bool fb_fetch = false;                       /* fragment program reads the destination colour (subpassInput at set 1 binding 32) */
 };
@@ -186,7 +189,7 @@ struct VertexProgram {
     uint16_t stream_stride[GXM_MAX_STREAMS] = {0};
 };
 struct FragmentProgram { uint32_t id = 0; Program *prog = nullptr; Program *vprog = nullptr; BlendInfo blend; uint32_t out_fmt = 0, msaa = 0; };
-struct RenderTargetObj { uint32_t w = 960, h = 544, flags = 0; };
+struct RenderTargetObj { uint32_t w = 960, h = 544, flags = 0, ms = 0; };
 
 struct StencilState { uint32_t func = 0x0E000000u, fail = 0, zfail = 0, zpass = 0; uint8_t cmask = 0xFF, wmask = 0xFF; uint32_t ref = 0; };
 

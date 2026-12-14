@@ -216,8 +216,77 @@ void rt_note_missing(uint32_t target) {
     pthread_mutex_unlock(&g_missing_lock);
 }
 
+/* Float-state signal for the input layer: PlayerActionFloat::update (0x8142abd0) is dispatched through the vtable, i.e. via rt_call. */
+volatile uint64_t g_rt_float_tick_us;
+/* debug: GR_PROBE_FN=hex,hex,.. (guest fns) dumps 128 words of r0 (this) after each indirect call to probe_fn_<addr>.txt */
+static uint32_t g_probe_addr[8]; static FILE *g_probe_file[8]; static int g_probe_n; static uint32_t g_probe_fn;
+__attribute__((constructor)) static void probe_fn_init(void) {
+    const char *e = getenv("GR_PROBE_FN"); if (!e || !*e) return;
+    char *dup = strdup(e), *sv = NULL;
+    for (char *t = strtok_r(dup, ",", &sv); t && g_probe_n < 8; t = strtok_r(NULL, ",", &sv)) {
+        uint32_t a = (uint32_t)strtoul(t, NULL, 16) & ~1u; char nm[64]; snprintf(nm, sizeof nm, "probe_fn_%08x.txt", a);
+        g_probe_file[g_probe_n] = fopen(nm, "w"); g_probe_addr[g_probe_n++] = a; g_probe_fn = 1;
+    }
+    free(dup);
+}
+static void probe_fn_call(GuestCtx *c, GuestFn fn, uint32_t target) {
+    uint32_t th = c->r[0]; int k = -1;
+    for (int i = 0; i < g_probe_n; i++) if (g_probe_addr[i] == (target & ~1u)) k = i;
+    fn(c);
+    if (k < 0 || !g_probe_file[k]) return;
+    FILE *f = g_probe_file[k];
+    fprintf(f, "%.4f %08x", (double)rt_time_us() / 1e6, th);
+    for (uint32_t o = 0; o < 0x200; o += 4) fprintf(f, " %08x", rt_r32(c, th + o));
+    fputc(10, f); fflush(f);
+}
+/* debug (meta/timing_audit.md): GR_PROBE_CALLHIST=1 counts indirect calls per target between GR_PROBE_T0 and GR_PROBE_T1
+ * (seconds, log clock) and writes callhist.txt ("target count calls_per_second") once T1 has passed. Finds per-frame
+ * virtual update methods of a scene; disabled = one predictable branch. */
+#define CH_N 65536u
+static uint32_t g_ch_key[CH_N], g_ch_cnt[CH_N]; static int g_ch_on = -1, g_ch_done; static double g_ch_t0, g_ch_t1;
+static void callhist_init(void) {
+    const char *e = getenv("GR_PROBE_CALLHIST"); g_ch_on = (e && *e && *e != '0') ? 1 : 0;
+    const char *a = getenv("GR_PROBE_T0"), *b = getenv("GR_PROBE_T1");
+    g_ch_t0 = a ? atof(a) : 0; g_ch_t1 = b ? atof(b) : 1e9;
+}
+static void callhist_dump(void) {
+    FILE *f = fopen("callhist.txt", "w"); if (!f) return;
+    double w = g_ch_t1 - g_ch_t0; if (w <= 0) w = 1;
+    for (uint32_t i = 0; i < CH_N; i++) if (g_ch_key[i]) fprintf(f, "%08x %u %.2f\n", g_ch_key[i], g_ch_cnt[i], g_ch_cnt[i] / w);
+    fclose(f); RT_LOGI("callhist: written (window %.1f-%.1f s)", g_ch_t0, g_ch_t1);
+}
+static void callhist_add(uint32_t t) {
+    double now = (double)rt_time_us() / 1e6;
+    if (now < g_ch_t0) return;
+    if (now > g_ch_t1) { if (!__atomic_exchange_n(&g_ch_done, 1, __ATOMIC_ACQ_REL)) callhist_dump(); return; }
+    t &= ~1u; uint32_t h = (t * 2654435761u) >> 16;
+    for (uint32_t k = 0; k < CH_N; k++, h = (h + 1) & (CH_N - 1)) {
+        uint32_t cur = __atomic_load_n(&g_ch_key[h], __ATOMIC_ACQUIRE);
+        if (cur == t) { __atomic_fetch_add(&g_ch_cnt[h], 1, __ATOMIC_RELAXED); return; }
+        if (!cur) { uint32_t z = 0; if (__atomic_compare_exchange_n(&g_ch_key[h], &z, t, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || z == t) { __atomic_fetch_add(&g_ch_cnt[h], 1, __ATOMIC_RELAXED); return; } }
+    }
+}
 void rt_call(GuestCtx *c, uint32_t target) {
+    if (G_UNLIKELY((target & ~1u) == 0x8142abd0u)) g_rt_float_tick_us = rt_time_us();
+    if (G_UNLIKELY(g_ch_on != 0)) { if (g_ch_on < 0) callhist_init(); if (g_ch_on > 0 && !g_ch_done) callhist_add(target); }
     GuestFn fn = rt_lookup(target);
+    /* cam:pl_slide::update (0x8106a632) rolls the camera by the gyro quaternion q_rel (0x8168c2d0), which our slide
+       steering drives with an injected tilt. Hide q_rel from the camera only (identity), steering still reads it.
+       GR_SLIDE_CAM_ROLL=1 restores the Vita roll. ponytail: also drops real-gyro pitch in the slide camera; strip only
+       the Z-roll from q_rel if gyro users miss it (meta/slide_camera.md option A keeps pitch). */
+    if (G_UNLIKELY((target & ~1u) == 0x8106a632u) && fn) {
+        static int level = -1;
+        if (level < 0) { const char *e = getenv("GR_SLIDE_CAM_ROLL"); level = !(e && atoi(e) != 0); }
+        if (level) {
+            uint32_t *q = (uint32_t *)rt_g2h(0x8168c2d0u), save[4];
+            memcpy(save, q, sizeof save);
+            q[0] = q[1] = q[2] = 0; q[3] = 0x3f800000u;
+            fn(c);
+            memcpy(q, save, sizeof save);
+            return;
+        }
+    }
+    if (G_UNLIKELY(g_probe_fn != 0) && fn) { uint32_t a_ = target & ~1u; for (int i_ = 0; i_ < g_probe_n; i_++) if (g_probe_addr[i_] == a_) { probe_fn_call(c, fn, target); return; } }
     if (fn) { fn(c); return; }
     uint32_t a = target & ~1u;
     if (a >= GMAP_THUNK_BASE && a < GMAP_THUNK_BASE + GMAP_THUNK_SIZE) {

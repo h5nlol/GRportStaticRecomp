@@ -20,6 +20,7 @@ typedef struct Fiber {
     RegSave regs;
     uint32_t incoming;         /* arg delivered by the context that switched to us */
     int started, finished;
+    int own_stack;             /* stack came from mem_region_alloc (freed on re-init / finalize) */
     struct Fiber *next;
 } Fiber;
 
@@ -99,11 +100,14 @@ static void fb_Initialize(GuestCtx *c) {
     } else if (f->host) { hf_destroy(f->host); f->host = NULL; }
     f->gaddr = g;
     snprintf(f->name, sizeof f->name, "%s", G2HS(ARG(1)) ? G2HS(ARG(1)) : "fiber");
+    if (f->own_stack) { mem_region_free(f->stack); f->own_stack = 0; }   /* 0.21.1: re-init used to leak a 64 KB stack each time (region 0 full after ~28 min -> crash) */
     f->entry = ARG(2); f->arg_init = ARG(3); f->stack = ARG(4); f->stack_size = ARG(5);
     f->started = f->finished = 0;
     if (!f->stack || !f->stack_size) {   /* no context memory given: allocate a guest stack */
         f->stack_size = 64 * 1024;
         f->stack = mem_region_alloc(0, f->stack_size, 0x1000);
+        f->own_stack = f->stack != 0;
+        if (!f->stack) RT_LOGE("fiber '%s': no guest memory for its stack", f->name);
     }
     memset(G2H(g), 0, 128);
     snprintf((char *)G2H(g), 32, "%s", f->name);
@@ -114,6 +118,7 @@ static void fb_Finalize(GuestCtx *c) {
     Fiber *f = fiber_find(ARG(0));
     if (!f) { RET(0x80590002); return; }
     if (f->host && f != t_cur) { hf_destroy(f->host); f->host = NULL; }
+    if (f->own_stack && f != t_cur) { mem_region_free(f->stack); f->own_stack = 0; f->stack = 0; }
     f->started = 0;
     RET(0);
 }

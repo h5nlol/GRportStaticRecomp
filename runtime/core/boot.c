@@ -28,6 +28,10 @@ int rt_boot(const RtBootConfig *cfg) {
         RT_LOGI("data patch %08x: %08x -> %08x", a, *(uint32_t *)(g_mem + a), v);
         memcpy(g_mem + a, &v, 4);
     }
+    /* fb19 item 8: ComicDemo camera tilt (f_813cfc90) clamps the relative device quaternion x/y to +-sin(pi/16) (cached in a function-local static, guard 0x816ac20c, value 0x816ac208),
+     * which at the widescreen build lets gyro pans slide past the page art. Pre-seed the static with a smaller limit (GR_COMIC_TILT_SCALE, default 0.62; 1 = stock; guard seeded only if != 1). */
+    { const char *e = getenv("GR_COMIC_TILT_SCALE"); float sc = e && *e ? (float)atof(e) : 0.62f;
+      if (sc > 0.0f && sc < 0.999f) { float lim = 0.19509032f * sc; uint32_t g = 1; memcpy(g_mem + 0x816ac208u, &lim, 4); memcpy(g_mem + 0x816ac20cu, &g, 4); RT_LOGI("comic tilt clamp scale %.2f (limit %.4f)", sc, lim); } }
     char sym[1200]; snprintf(sym, sizeof sym, "%s/functions.json", rt_meta_dir());
     loader_load_symbols(sym);
     imports_init();

@@ -26,6 +26,7 @@
         android:allowBackup="true"
         android:appCategory="game"
         android:isGame="true"
+        android:enableOnBackInvokedCallback="true"
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -36,7 +37,9 @@
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
-            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize|density"
+            android:screenOrientation="fullUser"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -71,6 +71,26 @@ typedef void (*PlatAudioCb)(void *user, int16_t *out, int frames);
 int  plat_audio_open(int rate, int channels, PlatAudioCb cb, void *user);   /* 0 = ok */
 void plat_audio_close(void);
 
+
+/* ---- savedata slot picker (SceSaveDataDialog list mode) ----
+ * Non-blocking: the runtime keeps the guest dialog RUNNING and calls plat_savedata_pick() on every sceSaveDataDialogGetStatus poll with the
+ * same arguments until it stops returning PLAT_PICK_PENDING. The first call starts the picker UI; the call that returns a result consumes it.
+ * mode: 1 = save (existing slots ask "overwrite?", empty slots are shown), 2 = load (only existing slots are listed). */
+#define PLAT_PICK_PENDING (-2)   /* UI still open */
+#define PLAT_PICK_AUTO    (-3)   /* platform has no UI: the runtime auto-picks (newest slot when loading, focused slot when saving) */
+/* return value -1 = cancelled, >= 0 = chosen slot id */
+typedef struct PlatSaveSlot {
+    int  id;
+    int  exists;                 /* 1 = slot holds a save (slot param readable), 0 = empty (save mode only) */
+    char title[64];              /* slot name, e.g. "Auto-Save" */
+    char subtitle[128];          /* episode text */
+    char detail[256];            /* play time / reputation / gems (may contain newlines) */
+    char date[24];               /* "MM/DD/YYYY HH:MM" or "" */
+    char icon[160];              /* absolute path of the slot thumbnail if the game wrote one (png/jpg), else "" */
+} PlatSaveSlot;
+int  plat_savedata_pick(int mode, const PlatSaveSlot *slots, int n, int focus);
+void plat_savedata_abort(void);   /* sceSaveDataDialogAbort/Term while a picker is open: close it */
+
 /* ---- lifecycle ---- */
 int  plat_should_quit(void);
 void plat_pump_events(void);          /* host main thread only */

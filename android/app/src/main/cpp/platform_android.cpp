@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <string>
 #include <dirent.h>
 #include <cctype>
 #include <cerrno>
@@ -264,6 +265,7 @@ uint32_t g_key_buttons = 0;
 uint32_t g_axis_buttons = 0;
 
 /* ---- control mapping settings (gr_settings.txt / gr_env.txt) ---- */
+float g_raw_l[2] = {0, 0}; bool g_raw_l_on = false;   /* unscaled left stick (applied with/without the multiplier at read time) */
 float g_stick_mult = 1.4f;          /* GR_STICK_MULT: left stick multiplier (clamped per axis) so omni-running reaches full speed */
 bool  g_ps4_controls = true;        /* GR_PS4_CONTROLS: L2/R2 -> synthesized touch gestures like Gravity Rush Remastered on PS4 */
 extern "C" int gxm_present_rect(float *x0, float *y0, float *x1, float *y1) __attribute__((weak));   /* runtime/gxm: where the presented image sits in the window (normalised) */
@@ -277,6 +279,8 @@ uint64_t g_slide_last_us = 0;
 constexpr float kSlideSlewPerSec = 1.6f;   /* max finger speed, panel widths per second */
 /* On-screen touch controls (MainActivity overlay -> JNI): virtual buttons / sticks, merged with the gamepad state. */
 uint32_t g_vk_buttons = 0;                 /* PLAT_BTN_* from virtual face buttons / Start / Select / L1 / R1 / R3 */
+uint64_t g_vk_down_us[4] = { 0, 0, 0, 0 }; bool g_vk_hold[4] = { false, false, false, false };   /* virtual Circle (1) / Triangle (3): press time, release pending */
+constexpr uint64_t kVkMinHoldUs = 90000;
 bool     g_vk_l2 = false, g_vk_r2 = false; /* virtual L2 / R2 (PS4-remaster triggers) */
 float    g_vstick[4] = {0, 0, 0, 0};       /* virtual left x,y / right x,y in -1..1 */
 bool     g_vstick_on[2] = {false, false};
@@ -367,7 +371,18 @@ void resolve_external_files_dir(ANativeActivity *activity) {
 
 uint8_t norm_axis_to_u8(float v, float mult = 1.0f) {
     if (std::fabs(v) < 0.08f) v = 0.0f; /* small deadzone */
-    v *= mult;
+    if (mult > 1.0f) {
+        /* GR_STICK_MULT only above a knee (0.5): deflections up to the knee stay 1:1 (walk speed and the float/aim turn rate are
+         * proportional to stick magnitude); [knee, 1/mult] is stretched to [knee, 1] so full run speed is still reached. */
+        const float knee = 0.5f, top = 1.0f / mult;
+        float a = std::fabs(v);
+        if (a > knee) {
+            a = (top > knee + 1e-3f) ? std::min(1.0f, knee + (a - knee) * (1.0f - knee) / (top - knee)) : 1.0f;
+            v = std::copysign(a, v);
+        }
+    } else {
+        v *= mult;
+    }
     float clamped = std::clamp(v, -1.0f, 1.0f);
     int val = static_cast<int>(std::lround((clamped * 0.5f + 0.5f) * 255.0f));
     return static_cast<uint8_t>(std::clamp(val, 0, 255));
@@ -399,6 +414,8 @@ uint32_t map_android_keycode(int32_t keycode) {
 
 /* Re-derive PlatInput.buttons and advance the PS4-trigger gesture state machine. Caller holds g_input_lock. */
 void synth_update_locked(uint64_t now) {
+    for (int id = 1; id <= 3; id += 2)   /* deferred release of a short virtual Circle / Triangle tap */
+        if (g_vk_hold[id] && now - g_vk_down_us[id] >= kVkMinHoldUs) { g_vk_hold[id] = false; g_vk_buttons &= ~(id == 1 ? PLAT_BTN_CIRCLE : PLAT_BTN_TRIANGLE); }
     bool l2 = g_key_l2 || g_axis_l2 || g_vk_l2, r2 = g_key_r2 || g_axis_r2 || g_vk_r2;
     uint32_t b = g_key_buttons | g_axis_buttons | g_vk_buttons;
     /* (R3 -> D-pad down camera reset is done in runtime/input/input.c) */
@@ -426,6 +443,24 @@ void synth_update_locked(uint64_t now) {
         static bool prev_swipe = false;
         if (g_swipe_active && !prev_swipe) gr_log(GR_LOG_INFO, "PS4 triggers: dodge swipe dir (%.2f, %.2f)", g_swipe_dir[0], g_swipe_dir[1]);
         prev_swipe = g_swipe_active;
+    }
+    {   /* per-button press latch: a newly pressed bit stays reported for >= GR_BTN_LATCH_US even if its UP arrives before the next game poll (released here, never in plat_get_input) */
+        static int s_on = -1; static uint64_t s_us = 20000;
+        static uint32_t s_prev_raw = 0, s_latched = 0; static uint64_t s_down[32];
+        if (s_on < 0) {
+            const char *e = getenv("GR_BTN_LATCH"); s_on = (e && *e) ? (atoi(e) != 0) : 1;
+            const char *u = getenv("GR_BTN_LATCH_US"); if (u && *u) { long v = atol(u); if (v >= 0) s_us = static_cast<uint64_t>(v); }
+        }
+        if (s_on) {
+            uint32_t raw = b, rising = raw & ~s_prev_raw;
+            for (int i = 0; i < 32; ++i) {
+                uint32_t m = 1u << i;
+                if (rising & m) { s_down[i] = now; s_latched |= m; }
+                else if ((s_latched & m) && (raw & m) == 0 && now - s_down[i] >= s_us) s_latched &= ~m;
+            }
+            s_prev_raw = raw;
+            b = raw | s_latched;
+        }
     }
     g_snap.input.buttons = b;
 }
@@ -600,8 +635,12 @@ void gr_platform_init(struct android_app *app, int sensor_looper_id) {
     snprintf(log_path, sizeof(log_path), "%s/gravityport.log", g_ext_files_dir);
     {   /* keep the previous run's log (a crash log is the most valuable one) */
         char prev[1100];
-        snprintf(prev, sizeof(prev), "%s/gravityport.prev.log", g_ext_files_dir);
+        snprintf(prev, sizeof(prev), "%s/gravityport_prev.log", g_ext_files_dir);
         rename(log_path, prev);
+        char rl[1100], rlp[1100];   /* runtime.log is opened (truncated) later by rt_boot */
+        snprintf(rl, sizeof(rl), "%s/runtime.log", g_ext_files_dir);
+        snprintf(rlp, sizeof(rlp), "%s/runtime_prev.log", g_ext_files_dir);
+        rename(rl, rlp);
     }
     gr_log_init(log_path);
     if (gr_log_get_fd() >= 0) dup2(gr_log_get_fd(), 2);   /* runtime crash dumps go to stderr */
@@ -910,6 +949,81 @@ void gr_platform_process_sensor_events(void) {
     }
 }
 
+/* ================= savedata slot picker (runtime/core/stubs.c -> plat_savedata_pick -> MainActivity.showSavePicker) ================= */
+static JNIEnv *thread_env();
+static std::atomic<int> g_pick_state{0};    /* 0 idle, 1 picker open, 2 answer ready */
+static std::atomic<int> g_pick_result{-1};
+
+static void savepicker_key(int cmd) {
+    JNIEnv *env = thread_env();
+    if (!env || !g_activity) return;
+    jclass cls = env->GetObjectClass(g_activity);
+    jmethodID m = env->GetMethodID(cls, "pickerKey", "(I)V");
+    if (m) env->CallVoidMethod(g_activity, m, (jint)cmd);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
+static jobjectArray jstr_array(JNIEnv *env, int n, const std::vector<std::string> &v) {
+    jclass sc = env->FindClass("java/lang/String");
+    jobjectArray a = env->NewObjectArray(n, sc, nullptr);
+    for (int i = 0; i < n; i++) { jstring js = env->NewStringUTF(v[i].c_str()); env->SetObjectArrayElement(a, i, js); env->DeleteLocalRef(js); }
+    env->DeleteLocalRef(sc);
+    return a;
+}
+
+extern "C" int plat_savedata_pick(int mode, const PlatSaveSlot *slots, int n, int focus) {
+    int st = g_pick_state.load();
+    if (st == 2) { g_pick_state.store(0); return g_pick_result.load(); }
+    if (st == 1) return PLAT_PICK_PENDING;
+    JNIEnv *env = thread_env();
+    if (!env || !g_activity || n <= 0) return PLAT_PICK_AUTO;
+    jclass cls = env->GetObjectClass(g_activity);
+    jmethodID m = env->GetMethodID(cls, "showSavePicker",
+        "(II[I[I[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");
+    if (!m) { if (env->ExceptionCheck()) env->ExceptionClear(); env->DeleteLocalRef(cls); return PLAT_PICK_AUTO; }
+    std::vector<jint> ids(n), ex(n);
+    std::vector<std::string> ti(n), su(n), de(n), da(n), ic(n);
+    for (int i = 0; i < n; i++) {
+        ids[i] = slots[i].id; ex[i] = slots[i].exists;
+        ti[i] = slots[i].title; su[i] = slots[i].subtitle; de[i] = slots[i].detail; da[i] = slots[i].date; ic[i] = slots[i].icon;
+    }
+    jintArray jids = env->NewIntArray(n); env->SetIntArrayRegion(jids, 0, n, ids.data());
+    jintArray jex = env->NewIntArray(n); env->SetIntArrayRegion(jex, 0, n, ex.data());
+    jobjectArray jti = jstr_array(env, n, ti), jsu = jstr_array(env, n, su), jde = jstr_array(env, n, de), jda = jstr_array(env, n, da), jic = jstr_array(env, n, ic);
+    g_pick_state.store(1);
+    env->CallVoidMethod(g_activity, m, (jint)mode, (jint)focus, jids, jex, jti, jsu, jde, jda, jic);
+    bool bad = env->ExceptionCheck();
+    if (bad) { env->ExceptionClear(); g_pick_state.store(0); }
+    env->DeleteLocalRef(jids); env->DeleteLocalRef(jex); env->DeleteLocalRef(jti); env->DeleteLocalRef(jsu);
+    env->DeleteLocalRef(jde); env->DeleteLocalRef(jda); env->DeleteLocalRef(jic); env->DeleteLocalRef(cls);
+    if (bad) return PLAT_PICK_AUTO;
+    gr_log(GR_LOG_INFO, "savedata picker: opened (mode %d, %d slots, focus %d)", mode, n, focus);
+    return PLAT_PICK_PENDING;
+}
+
+extern "C" void plat_savedata_abort(void) {
+    if (g_pick_state.load() != 1) return;
+    JNIEnv *env = thread_env();
+    if (env && g_activity) {
+        jclass cls = env->GetObjectClass(g_activity);
+        jmethodID m = env->GetMethodID(cls, "hideSavePicker", "()V");
+        if (m) env->CallVoidMethod(g_activity, m);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+    }
+    g_pick_state.store(0);
+}
+
+/* Java -> native: the player picked a slot (>= 0) or cancelled (-1) */
+extern "C" JNIEXPORT void JNICALL
+Java_com_gravityport_app_MainActivity_nativePickResult(JNIEnv *env, jobject thiz, jint slot) {
+    (void)env; (void)thiz;
+    gr_log(GR_LOG_INFO, "savedata picker: result %d", (int)slot);
+    g_pick_result.store(slot);
+    g_pick_state.store(2);
+}
+
 int32_t gr_platform_handle_input_event(const AInputEvent *event) {
     if (!event) return 0;
 
@@ -919,6 +1033,21 @@ int32_t gr_platform_handle_input_event(const AInputEvent *event) {
     if (type == AINPUT_EVENT_TYPE_KEY) {
         int32_t keycode = AKeyEvent_getKeyCode(event);
         int32_t action = AKeyEvent_getAction(event);
+        if (g_pick_state.load() == 1 && action == AKEY_EVENT_ACTION_DOWN) {
+            /* savedata slot picker open: gamepad / D-pad / Back drive its Java UI instead of the game (key UP still falls through so no button sticks) */
+            int cmd = -1;
+            switch (keycode) {
+            case AKEYCODE_DPAD_UP: cmd = 0; break;
+            case AKEYCODE_DPAD_DOWN: cmd = 1; break;
+            case AKEYCODE_DPAD_LEFT: cmd = 2; break;
+            case AKEYCODE_DPAD_RIGHT: cmd = 3; break;
+            case AKEYCODE_BUTTON_A: case AKEYCODE_DPAD_CENTER: case AKEYCODE_ENTER: case AKEYCODE_BUTTON_START: cmd = 4; break;
+            case AKEYCODE_BUTTON_B: case AKEYCODE_BACK: case AKEYCODE_ESCAPE: cmd = 5; break;
+            default: break;
+            }
+            if (cmd >= 0) { savepicker_key(cmd); return 1; }
+            if (map_android_keycode(keycode) != 0 || keycode == AKEYCODE_BUTTON_L2 || keycode == AKEYCODE_BUTTON_R2) return 1;
+        }
         if (keycode == AKEYCODE_BACK) {
             /* short press: nothing (the Vita has no back button); long press: menu with exit */
             if (action == AKEY_EVENT_ACTION_DOWN &&
@@ -927,6 +1056,8 @@ int32_t gr_platform_handle_input_event(const AInputEvent *event) {
                 g_back_down_handled = true;
                 gr_platform_show_menu();
             } else if (action == AKEY_EVENT_ACTION_UP) {
+                /* Back gesture / short press (API < 33; on 33+ the Java OnBackInvokedCallback takes it): open the in-game menu */
+                if (!g_back_down_handled && !(AKeyEvent_getFlags(event) & AKEY_EVENT_FLAG_CANCELED)) gr_platform_show_menu();
                 g_back_down_handled = false;
             }
             return 1;
@@ -975,6 +1106,12 @@ int32_t gr_platform_handle_input_event(const AInputEvent *event) {
             float hx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_X, 0);
             float hy = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_Y, 0);
 
+            if (g_pick_state.load() == 1) {   /* savedata picker: hat / left stick up-down moves the selection (edge triggered), hat is hidden from the game */
+                int dir = hy > 0.5f || ly > 0.6f ? 1 : (hy < -0.5f || ly < -0.6f ? -1 : 0);
+                static int s_last_dir = 0;
+                if (dir != s_last_dir) { if (dir) savepicker_key(dir > 0 ? 1 : 0); s_last_dir = dir; }
+                hx = hy = 0.0f;
+            }
             uint32_t ax_btns = 0;
             if (hx < -0.5f) ax_btns |= PLAT_BTN_LEFT;
             if (hx >  0.5f) ax_btns |= PLAT_BTN_RIGHT;
@@ -987,6 +1124,7 @@ int32_t gr_platform_handle_input_event(const AInputEvent *event) {
             g_axis_r2 = rt > 0.5f;
             g_snap.input.lx = norm_axis_to_u8(lx, g_stick_mult);
             g_snap.input.ly = norm_axis_to_u8(ly, g_stick_mult);
+            g_raw_l[0] = lx; g_raw_l[1] = ly; g_raw_l_on = true;
             g_snap.input.rx = norm_axis_to_u8(rx);
             g_snap.input.ry = norm_axis_to_u8(ry);
             synth_update_locked(now_us());
@@ -1195,7 +1333,7 @@ void gr_platform_on_cmd(struct android_app *app, int32_t cmd) {
         if (app->window) set_window(app->window);
         break;
     case APP_CMD_TERM_WINDOW:
-        gr_log(GR_LOG_INFO, "Lifecycle: TERM_WINDOW");
+        gr_log(GR_LOG_INFO, "Lifecycle: TERM_WINDOW"); gr_log_flush();
         set_window(nullptr);
         usleep(150 * 1000);   /* let the presenting thread notice before the window dies */
         break;
@@ -1224,7 +1362,7 @@ void gr_platform_on_cmd(struct android_app *app, int32_t cmd) {
     case APP_CMD_START: gr_log(GR_LOG_INFO, "Lifecycle: START"); break;
     case APP_CMD_STOP: gr_log(GR_LOG_INFO, "Lifecycle: STOP"); gr_log_flush(); break;
     case APP_CMD_GAINED_FOCUS: gr_log(GR_LOG_INFO, "Lifecycle: GAINED_FOCUS"); break;
-    case APP_CMD_LOST_FOCUS: gr_log(GR_LOG_INFO, "Lifecycle: LOST_FOCUS"); break;
+    case APP_CMD_LOST_FOCUS: gr_log(GR_LOG_INFO, "Lifecycle: LOST_FOCUS"); gr_log_flush(); break;
     case APP_CMD_DESTROY: gr_log(GR_LOG_INFO, "Lifecycle: DESTROY"); gr_log_flush(); break;
     default: break;
     }
@@ -1388,7 +1526,10 @@ void plat_get_input(PlatInput *out) {
     pthread_mutex_lock(&g_input_lock);
     synth_update_locked(mono_us);
     *out = g_snap.input;
-    if (g_vstick_on[0]) { out->lx = norm_axis_to_u8(g_vstick[0], g_stick_mult); out->ly = norm_axis_to_u8(g_vstick[1], g_stick_mult); }
+    /* GR_STICK_MULT is a run-speed aid only: while floating / aiming (PlayerActionFloat active) the left stick is 1:1. */
+    const float lmult = input_player_floating() ? 1.0f : g_stick_mult;
+    if (g_vstick_on[0]) { out->lx = norm_axis_to_u8(g_vstick[0], lmult); out->ly = norm_axis_to_u8(g_vstick[1], lmult); }
+    else if (g_raw_l_on) { out->lx = norm_axis_to_u8(g_raw_l[0], lmult); out->ly = norm_axis_to_u8(g_raw_l[1], lmult); }
     if (g_vstick_on[1]) { out->rx = norm_axis_to_u8(g_vstick[2]); out->ry = norm_axis_to_u8(g_vstick[3]); }
     synth_touches_locked(out, mono_us);
     memcpy(ra, g_raw_accel, sizeof(ra));
@@ -1571,6 +1712,14 @@ Java_com_gravityport_app_MainActivity_nativeFlushLog(JNIEnv *env, jobject thiz) 
     gr_log_flush();
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_gravityport_app_MainActivity_nativeLogLine(JNIEnv *env, jobject thiz, jstring s) {
+    (void)thiz;
+    if (!s) return;
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    if (c) { gr_log(GR_LOG_ERROR, "%s", c); gr_log_flush(); env->ReleaseStringUTFChars(s, c); }
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_gravityport_app_MainActivity_nativeGetLogPath(JNIEnv *env, jobject thiz) {
     (void)thiz;
@@ -1609,7 +1758,8 @@ Java_com_gravityport_app_MainActivity_nativeTouchButton(JNIEnv *env, jobject thi
     pthread_mutex_lock(&g_input_lock);
     if (id == 6) g_vk_l2 = down;
     else if (id == 7) g_vk_r2 = down;
-    else if (down) g_vk_buttons |= kBits[id];
+    else if (down) { g_vk_buttons |= kBits[id]; if (id == 1 || id == 3) { g_vk_down_us[id] = now_us(); g_vk_hold[id] = false; } }
+    else if ((id == 1 || id == 3) && now_us() - g_vk_down_us[id] < kVkMinHoldUs) g_vk_hold[id] = true;   /* fb19: a tap shorter than the game's poll interval must still be seen (pill Retry / Back / Rankings); released in synth_update_locked */
     else g_vk_buttons &= ~kBits[id];
     synth_update_locked(now_us());
     g_snap.input.timestamp_us = now_us();
